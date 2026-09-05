@@ -2,15 +2,12 @@ mod status;
 
 use std::sync::Arc;
 
-use axum::{
-    routing::get,
-    Router,
-};
+use axum::{Router, routing::get};
 
 use crate::storage::Store;
 
 #[derive(Clone)]
-pub struct AppState{
+pub struct AppState {
     pub store: Arc<Store>,
 }
 

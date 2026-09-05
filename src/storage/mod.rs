@@ -1,42 +1,47 @@
+mod error;
+mod jobs;
+mod migrations;
+
+pub use error::StorageError;
+
+use tokio::sync::Mutex;
 use turso::{Builder, Connection, Database};
 
 pub struct Store {
     _database: Database,
-    connection: Connection,
+    connection: Mutex<Connection>,
 }
 
 impl Store {
-    pub async fn memory() -> turso::Result<Self> {
-        let database = Builder::new_local(":memory:")
-            .build()
-            .await?;
+    pub async fn memory() -> Result<Self, StorageError> {
+        let database = Builder::new_local(":memory:").build().await?;
 
+        Self::open(database).await
+    }
+
+    pub async fn local(path: &str) -> Result<Self, StorageError> {
+        let database = Builder::new_local(path).build().await?;
+
+        Self::open(database).await
+    }
+
+    async fn open(database: Database) -> Result<Self, StorageError> {
         let connection = database.connect()?;
+
+        connection.execute("PRAGMA foreign_keys = ON", ()).await?;
+
+        migrations::run(&connection).await?;
 
         Ok(Self {
             _database: database,
-            connection,
+            connection: Mutex::new(connection),
         })
     }
 
-    pub async fn local(path: &str) -> turso::Result<Self> {
-        let database = Builder::new_local(path)
-            .build()
-            .await?;
+    pub async fn ping(&self) -> Result<(), StorageError> {
+        let connection = self.connection.lock().await;
 
-        let connection = database.connect()?;
-
-        Ok(Self {
-            _database: database,
-            connection,
-        })
-    }
-
-    pub async fn ping(&self) -> turso::Result<()> {
-        let mut rows = self
-            .connection
-            .query("SELECT 1", ())
-            .await?;
+        let mut rows = connection.query("SELECT 1", ()).await?;
 
         rows.next().await?;
 

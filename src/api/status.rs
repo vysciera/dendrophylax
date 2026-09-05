@@ -1,11 +1,7 @@
-use axum::{
-    extract::State,
-    http::StatusCode,
-    Json,
-};
+use axum::{Json, extract::State, http::StatusCode};
 
-use serde::Serialize;
 use super::AppState;
+use serde::Serialize;
 
 #[derive(Debug, Serialize)]
 pub struct StatusResponse {

@@ -1,13 +1,6 @@
-use std::{
-    fs,
-    path::Path,
-    sync::Arc,
-};
+use std::{fs, path::Path, sync::Arc};
 
-use dendrophylax::{
-    api,
-    storage::Store,
-};
+use dendrophylax::{api, storage::Store};
 use tokio::net::UnixListener;
 
 const DATABASE_PATH: &str = "./dendrophylax.db";
@@ -17,9 +10,7 @@ const SOCKET_PATH: &str = "/tmp/dendrophylax.sock";
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt::init();
 
-    let store = Arc::new(
-        Store::local(DATABASE_PATH).await?,
-    );
+    let store = Arc::new(Store::local(DATABASE_PATH).await?);
 
     let app = api::router(store);
 
@@ -27,10 +18,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let listener = UnixListener::bind(SOCKET_PATH)?;
 
-    tracing::info!(
-        socket = SOCKET_PATH,
-        "dendrophylax listening"
-    );
+    tracing::info!(socket = SOCKET_PATH, "dendrophylax listening");
 
     axum::serve(listener, app).await?;
     Ok(())
