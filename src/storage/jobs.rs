@@ -69,6 +69,235 @@ impl Store {
 
         Ok(Some(job_from_row(&row)?))
     }
+
+    pub async fn claim_next_job(&self) -> Result<Option<Job>, StorageError> {
+        let mut connection = self.connection.lock().await;
+
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+
+        let mut rows = transaction
+            .query(
+                r#"
+                SELECT id
+                FROM jobs
+                WHERE status = 'queued'
+                ORDER BY created_at ASC, id ASC
+                LIMIT 1
+                "#,
+                (),
+            )
+            .await?;
+
+        let Some(row) = rows.next().await? else {
+            drop(rows);
+            transaction.commit().await?;
+
+            return Ok(None);
+        };
+
+        let id: String = row.get(0)?;
+
+        drop(rows);
+
+        let changed = transaction
+            .execute(
+                r#"
+                UPDATE jobs
+                SET
+                    status = 'running',
+                    attempts = attempts + 1,
+                    started_at = unixepoch(),
+                    last_error = NULL
+                WHERE id = ?1
+                  AND status = 'queued'
+                "#,
+                [id.as_str()],
+            )
+            .await?;
+
+        if changed != 1 {
+            return Err(StorageError::ClaimConflict(id));
+        }
+
+        transaction
+            .execute(
+                r#"
+                INSERT INTO job_events (
+                    job_id,
+                    event,
+                    message
+                )
+                VALUES (
+                    ?1,
+                    'claimed',
+                    'job claimed by worker'
+                )
+                "#,
+                [id.as_str()],
+            )
+            .await?;
+
+        let mut rows = transaction
+            .query(
+                r#"
+                SELECT
+                    id,
+                    kind,
+                    status,
+                    payload,
+                    attempts,
+                    last_error,
+                    created_at,
+                    started_at,
+                    finished_at
+                FROM jobs
+                WHERE id = ?1
+                "#,
+                [id.as_str()],
+            )
+            .await?;
+
+        let row = rows
+            .next()
+            .await?
+            .ok_or_else(|| StorageError::ClaimConflict(id.clone()))?;
+
+        let job = job_from_row(&row)?;
+
+        drop(rows);
+
+        transaction.commit().await?;
+
+        Ok(Some(job))
+    }
+
+    pub async fn succeed_job(&self, id: Uuid) -> Result<Job, StorageError> {
+        self.finish_job(id, JobStatus::Succeeded, None).await
+    }
+
+    pub async fn fail_job(&self, id: Uuid, error: impl Into<String>) -> Result<Job, StorageError> {
+        self.finish_job(id, JobStatus::Failed, Some(error.into()))
+            .await
+    }
+
+    async fn finish_job(
+        &self,
+        id: Uuid,
+        target: JobStatus,
+        error: Option<String>,
+    ) -> Result<Job, StorageError> {
+        let mut connection = self.connection.lock().await;
+
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+
+        let mut rows = transaction
+            .query(
+                r#"
+                SELECT status
+                FROM jobs
+                WHERE id = ?1
+                "#,
+                [id.to_string()],
+            )
+            .await?;
+
+        let Some(row) = rows.next().await? else {
+            drop(rows);
+
+            return Err(StorageError::JobNotFound(id));
+        };
+
+        let raw_status: String = row.get(0)?;
+
+        drop(rows);
+
+        let current = JobStatus::parse(&raw_status)
+            .ok_or_else(|| StorageError::InvalidJobStatus(raw_status))?;
+
+        if current != JobStatus::Running {
+            return Err(StorageError::InvalidTransition {
+                id,
+                from: current,
+                to: target,
+            });
+        }
+
+        let event = match target {
+            JobStatus::Succeeded => "succeeded",
+            JobStatus::Failed => "failed",
+
+            _ => {
+                return Err(StorageError::InvalidTransition {
+                    id,
+                    from: current,
+                    to: target,
+                });
+            }
+        };
+
+        transaction
+            .execute(
+                r#"
+                UPDATE jobs
+                SET
+                    status = ?1,
+                    last_error = ?2,
+                    finished_at = unixepoch()
+                WHERE id = ?3
+                  AND status = 'running'
+                "#,
+                turso::params![target.as_str(), error.as_deref(), id.to_string(),],
+            )
+            .await?;
+
+        transaction
+            .execute(
+                r#"
+                INSERT INTO job_events (
+                    job_id,
+                    event,
+                    message
+                )
+                VALUES (?1, ?2, ?3)
+                "#,
+                turso::params![id.to_string(), event, error.as_deref(),],
+            )
+            .await?;
+
+        let mut rows = transaction
+            .query(
+                r#"
+                SELECT
+                    id,
+                    kind,
+                    status,
+                    payload,
+                    attempts,
+                    last_error,
+                    created_at,
+                    started_at,
+                    finished_at
+                FROM jobs
+                WHERE id = ?1
+                "#,
+                [id.to_string()],
+            )
+            .await?;
+
+        let row = rows.next().await?.ok_or(StorageError::JobNotFound(id))?;
+
+        let job = job_from_row(&row)?;
+
+        drop(rows);
+
+        transaction.commit().await?;
+
+        Ok(job)
+    }
 }
 
 fn job_from_row(row: &Row) -> Result<Job, StorageError> {

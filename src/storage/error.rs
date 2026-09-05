@@ -1,6 +1,8 @@
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::domain::job::JobStatus;
+
 #[derive(Debug, Error)]
 pub enum StorageError {
     #[error("database error: {0}")]
@@ -26,4 +28,14 @@ pub enum StorageError {
 
     #[error("job claim conflict for {0}")]
     ClaimConflict(String),
+
+    #[error("job not found: {0}")]
+    JobNotFound(Uuid),
+
+    #[error("invalid job transition for {id}: {from:?} -> {to:?}")]
+    InvalidTransition {
+        id: Uuid,
+        from: JobStatus,
+        to: JobStatus,
+    },
 }
