@@ -5,11 +5,17 @@ struct Migration {
     sql: &'static str,
 }
 
-// ?????
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    sql: include_str!("../../migrations/0001_jobs.sql"),
-}];
+/// Applied in order; each runs once, inside its own transaction.
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        sql: include_str!("../../migrations/0001_jobs.sql"),
+    },
+    Migration {
+        version: 2,
+        sql: include_str!("../../migrations/0002_host_state.sql"),
+    },
+];
 
 pub async fn run(connection: &Connection) -> turso::Result<()> {
     connection
@@ -34,22 +40,17 @@ pub async fn run(connection: &Connection) -> turso::Result<()> {
         if rows.next().await?.is_some() {
             continue;
         }
+        drop(rows);
 
         let sql = format!(
-            r#"
-            BEGIN IMMEDIATE;
-
-            {}
-
-            INSERT INTO schema_migrations (version)
-            VALUES({});
-
-            COMMIT;
-            "#,
+            "BEGIN IMMEDIATE;\n{}\nINSERT INTO schema_migrations (version) VALUES ({});\nCOMMIT;",
             migration.sql, migration.version,
         );
 
-        connection.execute_batch(sql).await?;
+        if let Err(error) = connection.execute_batch(sql).await {
+            let _ = connection.execute_batch("ROLLBACK;").await;
+            return Err(error);
+        }
     }
 
     Ok(())

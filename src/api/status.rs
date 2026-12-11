@@ -1,25 +1,26 @@
-use axum::{Json, extract::State, http::StatusCode};
+use axum::{Json, extract::State};
+use serde_json::{Value, json};
 
 use super::AppState;
-use serde::Serialize;
 
-#[derive(Debug, Serialize)]
-pub struct StatusResponse {
-    name: &'static str,
-    status: &'static str,
-    database: &'static str,
-}
-
-pub async fn status(State(state): State<AppState>) -> Result<Json<StatusResponse>, StatusCode> {
-    state
-        .store
-        .ping()
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-
-    Ok(Json(StatusResponse {
-        name: "dendrophylax",
-        status: "ok",
-        database: "ok",
+/// Daemon health: the database, the job queue, and the host's view of Docker.
+pub async fn status(State(state): State<AppState>) -> Json<Value> {
+    let database = match state.store.ping().await {
+        Ok(()) => "ok".to_string(),
+        Err(error) => error.to_string(),
+    };
+    let jobs = state.store.job_counts().await.ok();
+    let host = match &state.host {
+        Some(host) => host.health().await,
+        None => json!(null),
+    };
+    let healthy = database == "ok" && host.get("error").is_none_or(Value::is_null);
+    Json(json!({
+        "name": "dendrophylax",
+        "version": env!("CARGO_PKG_VERSION"),
+        "status": if healthy { "ok" } else { "degraded" },
+        "database": database,
+        "jobs": jobs,
+        "host": host,
     }))
 }

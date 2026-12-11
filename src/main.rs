@@ -1,35 +1,49 @@
-use std::{fs, path::Path, sync::Arc};
+use std::sync::Arc;
 
-use dendrophylax::{api, storage::Store};
-use tokio::net::UnixListener;
+use dendrophylax::{
+    api::{self, AppState},
+    config::Config,
+    domain::job::Job,
+    server::bind_socket,
+    storage::Store,
+    worker::{ExecutionError, Executor, JobContext, Outcome, Worker},
+};
+use tokio::sync::watch;
 
-const DATABASE_PATH: &str = "./dendrophylax.db";
-const SOCKET_PATH: &str = "/tmp/dendrophylax.sock";
+/// Placeholder until the host runtime lands.
+struct NotYetImplemented;
+
+impl Executor for NotYetImplemented {
+    async fn execute(&self, job: Job, _ctx: JobContext) -> Result<Outcome, ExecutionError> {
+        Err(ExecutionError::new(format!("{} jobs are not implemented yet", job.kind.as_str())))
+    }
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt::init();
+    let config = Config::from_env()?;
 
-    let store = Arc::new(Store::local(DATABASE_PATH).await?);
+    std::fs::create_dir_all(&config.state_dir)?;
+    let store = Arc::new(Store::local(config.database_path()).await?);
+    store.recover_interrupted_jobs().await?;
 
-    let app = api::router(store);
+    let worker = Arc::new(
+        Worker::new(Arc::clone(&store), NotYetImplemented)
+            .with_concurrency(config.job_workers, config.heavy_jobs),
+    );
+    let state = AppState::new(Arc::clone(&store), worker.control());
+    let listener = bind_socket(&config.socket, config.socket_group)?;
+    tracing::info!(socket = %config.socket.display(), "dendrophylax listening");
 
-    remove_existing_socket(SOCKET_PATH)?;
-
-    let listener = UnixListener::bind(SOCKET_PATH)?;
-
-    tracing::info!(socket = SOCKET_PATH, "dendrophylax listening");
-
-    axum::serve(listener, app).await?;
-    Ok(())
-}
-
-fn remove_existing_socket(path: impl AsRef<Path>) -> std::io::Result<()> {
-    let path = path.as_ref();
-
-    if path.exists() {
-        fs::remove_file(path)?;
-    }
-
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let pool = tokio::spawn(Arc::clone(&worker).run(shutdown_rx));
+    axum::serve(listener, api::router(state))
+        .with_graceful_shutdown(async move {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
+    shutdown_tx.send(true)?;
+    pool.await??;
     Ok(())
 }

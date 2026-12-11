@@ -1,0 +1,407 @@
+//! The stored definition of one application, and its validation.
+
+use std::collections::HashSet;
+
+use serde::{Deserialize, Serialize};
+
+use super::release::Runtime;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesiredState {
+    Running,
+    Stopped,
+    /// Tear the application down. Removal only ever happens through this state.
+    Absent,
+}
+
+impl DesiredState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Stopped => "stopped",
+            Self::Absent => "absent",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Visibility {
+    #[default]
+    Public,
+    Unlisted,
+    /// Routed domains answer 404.
+    Private,
+}
+
+fn enabled_default() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Domain {
+    pub hostname: String,
+    #[serde(default)]
+    pub primary: bool,
+    #[serde(default = "enabled_default")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnvVar {
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HealthCheck {
+    /// HTTP path probed on port 8080 of the routed service, e.g. `/healthz`.
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u32>,
+}
+
+/// One container of an application. Validation currently allows exactly one,
+/// the routed service, which runs the application's release.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Service {
+    pub name: String,
+    /// A fixed image for a supporting service. `None` runs the application's release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env: Vec<EnvVar>,
+    /// Names of application secrets mounted as files at `/run/secrets/<name>`,
+    /// with `<NAME>_FILE` set in the environment.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secrets: Vec<String>,
+    /// The container directory backed by the application's persistent data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistent_path: Option<String>,
+    #[serde(default)]
+    pub routed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplicationSpec {
+    pub name: String,
+    /// The release this revision runs. Required unless the application is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<String>,
+    pub desired: DesiredState,
+    #[serde(default)]
+    pub visibility: Visibility,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub domains: Vec<Domain>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<HealthCheck>,
+    pub services: Vec<Service>,
+}
+
+impl ApplicationSpec {
+    /// The service that receives routed traffic.
+    pub fn routed_service(&self) -> Option<&Service> {
+        self.services.iter().find(|service| service.routed)
+    }
+
+    pub fn primary_domain(&self) -> Option<&str> {
+        self.domains
+            .iter()
+            .find(|domain| domain.primary && domain.enabled)
+            .map(|domain| domain.hostname.as_str())
+    }
+
+    pub fn health_timeout(&self) -> u32 {
+        self.health
+            .as_ref()
+            .and_then(|health| health.timeout_seconds)
+            .unwrap_or(30)
+    }
+
+    /// Checks the spec on its own. `runtime` is the runtime of the referenced
+    /// release, when it is known.
+    pub fn validate(&self, runtime: Option<Runtime>) -> Result<(), String> {
+        let name = self.name.trim();
+        if name.is_empty() || name.len() > 100 || name.chars().any(char::is_control) {
+            return Err("name must be 1-100 printable characters".into());
+        }
+        match (&self.release, self.desired) {
+            (None, DesiredState::Running | DesiredState::Stopped) => {
+                return Err("a release is required unless the application is absent".into());
+            }
+            (Some(release), _) if !super::release::valid_release_id(release) => {
+                return Err("release must be a release id (rel_...)".into());
+            }
+            _ => {}
+        }
+
+        if self.services.len() != 1 {
+            return Err("exactly one service is supported for now".into());
+        }
+        let service = &self.services[0];
+        if !service.routed {
+            return Err("the single service must be the routed one".into());
+        }
+        if service.image.is_some() {
+            return Err("the routed service runs the application's release; omit image".into());
+        }
+        validate_service_name(&service.name)?;
+
+        let mut env_names = HashSet::new();
+        for var in &service.env {
+            validate_env_name(&var.name)?;
+            if var.value.contains('\0') {
+                return Err(format!("environment variable {} contains a NUL byte", var.name));
+            }
+            if !env_names.insert(var.name.as_str()) {
+                return Err(format!("environment variable {} is set twice", var.name));
+            }
+        }
+        let mut secret_names = HashSet::new();
+        for secret in &service.secrets {
+            validate_secret_name(secret)?;
+            if !secret_names.insert(secret.as_str()) {
+                return Err(format!("secret {secret} is listed twice"));
+            }
+            if env_names.contains(format!("{secret}_FILE").as_str()) {
+                return Err(format!("environment variable {secret}_FILE clashes with a secret"));
+            }
+        }
+        if let Some(path) = &service.persistent_path {
+            validate_persistent_path(path)?;
+        }
+
+        match runtime {
+            Some(Runtime::Static) => {
+                if service.persistent_path.is_some()
+                    || !service.env.is_empty()
+                    || !service.secrets.is_empty()
+                {
+                    return Err(
+                        "static releases take no persistent path, environment or secrets".into(),
+                    );
+                }
+            }
+            Some(Runtime::Container) => {
+                if service.persistent_path.is_none() {
+                    return Err("container applications need a persistent_path".into());
+                }
+            }
+            None => {}
+        }
+
+        if let Some(health) = &self.health {
+            validate_health_path(&health.path)?;
+            if let Some(timeout) = health.timeout_seconds
+                && !(2..=120).contains(&timeout)
+            {
+                return Err("health timeout must be between 2 and 120 seconds".into());
+            }
+        }
+
+        let mut hostnames = HashSet::new();
+        let mut primaries = 0;
+        for domain in &self.domains {
+            if !valid_hostname(&domain.hostname) {
+                return Err(format!("invalid domain {:?}", domain.hostname));
+            }
+            if !hostnames.insert(normalize_hostname(&domain.hostname)) {
+                return Err(format!("domain {} is listed twice", domain.hostname));
+            }
+            if domain.primary {
+                primaries += 1;
+            }
+        }
+        if primaries > 1 {
+            return Err("at most one domain can be primary".into());
+        }
+        Ok(())
+    }
+}
+
+pub fn valid_app_id(value: &str) -> bool {
+    value.len() == 28
+        && value.starts_with("app_")
+        && value[4..].bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn validate_service_name(name: &str) -> Result<(), String> {
+    let ok = !name.is_empty()
+        && name.len() <= 32
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !name.starts_with('-');
+    if ok { Ok(()) } else { Err("service name must be 1-32 of [a-z0-9-]".into()) }
+}
+
+fn validate_env_name(name: &str) -> Result<(), String> {
+    let mut bytes = name.bytes();
+    let ok = name.len() <= 128
+        && matches!(bytes.next(), Some(b) if b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if ok { Ok(()) } else { Err(format!("invalid environment variable name {name:?}")) }
+}
+
+pub fn validate_secret_name(name: &str) -> Result<(), String> {
+    let mut bytes = name.bytes();
+    let ok = name.len() <= 64
+        && matches!(bytes.next(), Some(b) if b.is_ascii_uppercase() || b == b'_')
+        && bytes.all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    if ok { Ok(()) } else { Err(format!("secret name {name:?} must match [A-Z_][A-Z0-9_]*")) }
+}
+
+pub fn validate_health_path(path: &str) -> Result<(), String> {
+    if !path.starts_with('/')
+        || path.len() > 240
+        || path.contains("://")
+        || path.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("health path must begin with / and contain no whitespace".into());
+    }
+    Ok(())
+}
+
+pub fn validate_persistent_path(value: &str) -> Result<(), String> {
+    if !value.starts_with('/') || value.len() > 240 || value.chars().any(char::is_control) {
+        return Err("persistent path must be an absolute Linux container path".into());
+    }
+    let clean = value.len() > 1
+        && !value.ends_with('/')
+        && value[1..].split('/').all(|part| !part.is_empty() && part != "." && part != "..");
+    if !clean {
+        return Err("persistent path must be a clean, dedicated directory".into());
+    }
+    const RESERVED: [&str; 13] = [
+        "/proc", "/sys", "/dev", "/run", "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64",
+        "/boot", "/tmp", "/var/run",
+    ];
+    for prefix in RESERVED {
+        if value == prefix || value.starts_with(&format!("{prefix}/")) {
+            return Err(format!("persistent path {value} overlaps reserved path {prefix}"));
+        }
+    }
+    Ok(())
+}
+
+pub fn normalize_hostname(value: &str) -> String {
+    value.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+pub fn valid_hostname(value: &str) -> bool {
+    let value = normalize_hostname(value);
+    if value.is_empty() || value.len() > 253 || !value.contains('.') {
+        return false;
+    }
+    value.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec() -> ApplicationSpec {
+        serde_json::from_value(serde_json::json!({
+            "name": "Flowerpress",
+            "release": "rel_0123456789abcdef01234567",
+            "desired": "running",
+            "domains": [{"hostname": "press.example.com", "primary": true}],
+            "health": {"path": "/healthz"},
+            "services": [{
+                "name": "web",
+                "env": [{"name": "MODE", "value": "prod"}],
+                "secrets": ["DB_PASSWORD"],
+                "persistent_path": "/data",
+                "routed": true
+            }]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn accepts_a_container_spec() {
+        spec().validate(Some(Runtime::Container)).unwrap();
+        assert_eq!(spec().primary_domain(), Some("press.example.com"));
+        assert!(spec().domains[0].enabled);
+    }
+
+    #[test]
+    fn rejects_unknown_fields() {
+        let result = serde_json::from_value::<ApplicationSpec>(serde_json::json!({
+            "name": "x", "desired": "absent", "services": [], "extra": 1
+        }));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn exactly_one_routed_service() {
+        let mut two = spec();
+        two.services.push(two.services[0].clone());
+        assert!(two.validate(None).is_err());
+
+        let mut unrouted = spec();
+        unrouted.services[0].routed = false;
+        assert!(unrouted.validate(None).is_err());
+
+        let mut fixed_image = spec();
+        fixed_image.services[0].image = Some("redis".into());
+        assert!(fixed_image.validate(None).is_err());
+    }
+
+    #[test]
+    fn static_releases_take_no_state() {
+        assert!(spec().validate(Some(Runtime::Static)).is_err());
+        let mut site = spec();
+        site.services[0].persistent_path = None;
+        site.services[0].env.clear();
+        site.services[0].secrets.clear();
+        site.validate(Some(Runtime::Static)).unwrap();
+        assert!(site.validate(Some(Runtime::Container)).is_err());
+    }
+
+    #[test]
+    fn running_needs_a_release_but_absent_does_not() {
+        let mut no_release = spec();
+        no_release.release = None;
+        assert!(no_release.validate(None).is_err());
+        no_release.desired = DesiredState::Absent;
+        no_release.validate(None).unwrap();
+    }
+
+    #[test]
+    fn persistent_paths() {
+        for good in ["/data", "/var/lib/app", "/srv/x"] {
+            validate_persistent_path(good).unwrap();
+        }
+        for bad in ["", "data", "/", "/data/", "/a/../b", "/tmp/x", "/etc", "/run/x", "/a//b"] {
+            assert!(validate_persistent_path(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn hostnames_and_ids() {
+        assert!(valid_hostname("Press.Example.com."));
+        assert!(!valid_hostname("localhost"));
+        assert!(!valid_hostname("a_b.example.com"));
+        assert!(!valid_hostname("-a.example.com"));
+        assert!(valid_app_id("app_0123456789abcdef01234567"));
+        assert!(!valid_app_id("app_0123456789ABCDEF01234567"));
+    }
+
+    #[test]
+    fn secret_names() {
+        validate_secret_name("DB_PASSWORD").unwrap();
+        assert!(validate_secret_name("db").is_err());
+        assert!(validate_secret_name("../X").is_err());
+    }
+}

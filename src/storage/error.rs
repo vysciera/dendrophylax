@@ -8,26 +8,14 @@ pub enum StorageError {
     #[error("database error: {0}")]
     Database(#[from] turso::Error),
 
-    #[error("invalid job id: {0}")]
-    InvalidJobId(#[from] uuid::Error),
+    #[error("invalid id: {0}")]
+    InvalidId(#[from] uuid::Error),
 
-    #[error("invalid job kind: {0}")]
-    InvalidJobKind(String),
+    #[error("corrupt row: {0}")]
+    Corrupt(String),
 
-    #[error("invalid job status: {0}")]
-    InvalidJobStatus(String),
-
-    #[error("invalid job payload: {0}")]
-    InvalidPayload(#[from] serde_json::Error),
-
-    #[error("invalid job attempt count: {0}")]
-    InvalidAttempts(i64),
-
-    #[error("job {0} disappeared after creation")]
-    MissingCreatedJob(Uuid),
-
-    #[error("job claim conflict for {0}")]
-    ClaimConflict(String),
+    #[error("invalid stored JSON: {0}")]
+    InvalidJson(#[from] serde_json::Error),
 
     #[error("job not found: {0}")]
     JobNotFound(Uuid),
@@ -38,4 +26,11 @@ pub enum StorageError {
         from: JobStatus,
         to: JobStatus,
     },
+
+    /// A job could not be queued because another one holds its lock.
+    #[error("{0}")]
+    Conflict(String),
+
+    #[error("{0} not found")]
+    NotFound(String),
 }

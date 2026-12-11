@@ -1,4 +1,5 @@
 /target
-
-./dendrophylax.db
-./dendrophylax.db-wal
+.DS_Store
+*.db
+*.db-wal
+*.db-shm
