@@ -57,6 +57,10 @@ pub async fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
             .await?;
     }
     tracing::info!(applications = apps.len(), "queued boot reconcile");
+    // Keep live applications routed while the boot reconcile checks them.
+    if let Err(error) = runtime.seed_statuses().await {
+        tracing::warn!(error = %error.message, "could not read application states");
+    }
     if let Err(error) = runtime.refresh_routes().await {
         tracing::warn!(%error, "could not load Caddy routes at startup");
     }

@@ -189,3 +189,21 @@ async fn health_reports_docker_and_registries() {
     assert_eq!(health["docker"]["version"], "fake");
     assert!(health["error"].is_null());
 }
+
+#[tokio::test]
+async fn a_restarted_daemon_keeps_live_applications_routed() {
+    let host = Host::new().await;
+    deployed(&host).await;
+    // A fresh runtime over the same store and Docker: nothing cached yet.
+    let fresh = dendrophylax::runtime::Runtime::new(
+        std::sync::Arc::clone(&host.store),
+        host.docker.clone(),
+        host.runner.clone(),
+        host.caddy.clone(),
+        dendrophylax::layout::Layout::new(&host.config.data_root, &host.config.docker_data_root),
+        dendrophylax::runtime::Settings::from_config(&host.config),
+    );
+    fresh.seed_statuses().await.unwrap();
+    fresh.refresh_routes().await.unwrap();
+    assert!(host.last_caddyfile().contains(&format!("reverse_proxy {}:8080", container_name(APP_A))));
+}

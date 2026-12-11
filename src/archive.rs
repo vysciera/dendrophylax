@@ -4,7 +4,7 @@
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
 };
 
@@ -188,11 +188,11 @@ pub fn extract_zip(archive: &Path, dest: &Path, limits: Limits) -> Result<Extrac
         }
         let target = dest.join(&relative);
         if is_dir {
-            fs::create_dir_all(&target)?;
+            create_dirs(dest, &target)?;
             continue;
         }
         if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
+            create_dirs(dest, parent)?;
         }
 
         // The local header's name and extra lengths can differ from the central directory's.
@@ -235,6 +235,8 @@ pub fn extract_zip(archive: &Path, dest: &Path, limits: Limits) -> Result<Extrac
         if written != entry.size || crc.sum() != entry.crc {
             return Err(invalid(format!("archive entry {} is corrupt", entry.name)));
         }
+        // Explicit, so the daemon's umask does not leak into build contexts.
+        fs::set_permissions(&target, fs::Permissions::from_mode(if executable { 0o755 } else { 0o644 }))?;
         summary.files += 1;
         summary.bytes += written;
     }
@@ -242,6 +244,21 @@ pub fn extract_zip(archive: &Path, dest: &Path, limits: Limits) -> Result<Extrac
         return Err(invalid("archive contains no files"));
     }
     Ok(summary)
+}
+
+/// Creates `dir` and any missing parents below `root` with mode 0755,
+/// whatever the process umask.
+fn create_dirs(root: &Path, dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let mut current = dir;
+    while current != root && current.starts_with(root) {
+        fs::set_permissions(current, fs::Permissions::from_mode(0o755))?;
+        match current.parent() {
+            Some(parent) => current = parent,
+            None => break,
+        }
+    }
+    Ok(())
 }
 
 /// Finds the directory that holds `marker`: the extraction root, or its only
@@ -426,7 +443,7 @@ pub fn build_zip(entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::symlink;
 
     fn temp() -> PathBuf {
         let dir = std::env::temp_dir().join(format!("dph-archive-{}", uuid::Uuid::new_v4()));
@@ -460,6 +477,9 @@ mod tests {
         assert_eq!(fs::read(root.join("index.html")).unwrap(), b"<h1>hi</h1>");
         let mode = fs::metadata(root.join("run.sh")).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o755);
+        let mode = fs::metadata(root.join("index.html")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o644);
+        assert_eq!(fs::metadata(&root).unwrap().permissions().mode() & 0o777, 0o755);
         assert!(!out.join("__MACOSX").exists());
         fs::remove_dir_all(dir).unwrap();
     }

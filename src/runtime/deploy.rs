@@ -178,6 +178,17 @@ impl Runtime {
         Ok(())
     }
 
+    /// Learns every application's state from Docker, without changing
+    /// anything. Run at startup so routes to healthy applications stay up
+    /// while the boot reconcile verifies them.
+    pub async fn seed_statuses(&self) -> Result<(), ExecutionError> {
+        for app in self.store.list_applications().await? {
+            let status = self.observe(&app.id, app.spec.desired.as_str(), false).await;
+            self.set_status(status);
+        }
+        Ok(())
+    }
+
     /// Inspects the stable container now.
     pub(crate) async fn observe(&self, app_id: &str, desired: &str, with_stats: bool) -> RuntimeStatus {
         match self.docker.inspect_container(&container_name(app_id)).await {
