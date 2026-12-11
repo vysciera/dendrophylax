@@ -188,12 +188,10 @@ impl ApplicationSpec {
                     );
                 }
             }
-            Some(Runtime::Container) => {
-                if service.persistent_path.is_none() {
-                    return Err("container applications need a persistent_path".into());
-                }
+            Some(Runtime::Container) if service.persistent_path.is_none() => {
+                return Err("container applications need a persistent_path".into());
             }
-            None => {}
+            _ => {}
         }
 
         if let Some(health) = &self.health {

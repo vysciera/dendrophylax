@@ -41,7 +41,7 @@ impl Outcome {
 pub struct ExecutionError {
     pub message: String,
     /// Partial results to keep on the failed job (e.g. the deployment record).
-    pub result: Option<JobResult>,
+    pub result: Option<Box<JobResult>>,
     pub cancelled: bool,
 }
 
@@ -63,7 +63,7 @@ impl ExecutionError {
     }
 
     pub fn with_result(mut self, result: JobResult) -> Self {
-        self.result = Some(result);
+        self.result = Some(Box::new(result));
         self
     }
 }
@@ -172,7 +172,7 @@ impl<E: Executor> Worker<E> {
             }
             Ok(Err(error)) => {
                 if let Some(result) = error.result.clone() {
-                    self.store.set_job_result(job.id, result).await?;
+                    self.store.set_job_result(job.id, *result).await?;
                 }
                 if cancel_requested && (error.cancelled || !self.control.shutting_down()) {
                     self.store.cancel_running_job(job.id, "cancelled").await?
