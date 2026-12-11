@@ -10,9 +10,9 @@ pub async fn status(State(state): State<AppState>) -> Json<Value> {
         Err(error) => error.to_string(),
     };
     let jobs = state.store.job_counts().await.ok();
-    let host = match &state.host {
-        Some(host) => host.health().await,
-        None => json!(null),
+    let host = match &state.runtime {
+        Some(runtime) => runtime.health().await,
+        None => Value::Null,
     };
     let healthy = database == "ok" && host.get("error").is_none_or(Value::is_null);
     Json(json!({

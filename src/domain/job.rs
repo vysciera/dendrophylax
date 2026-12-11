@@ -87,6 +87,9 @@ pub enum JobPayload {
         /// Restore this snapshot (with the runtime stopped) before reconciling; set by rollback.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         restore_snapshot: Option<String>,
+        /// Deploy even a configuration whose last attempt failed.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        retry: bool,
     },
     Restart {
         app_id: String,
