@@ -1,8 +1,181 @@
 # dendrophylax
 
-Dendrophylax lindenii is a leafless epiphyte in the tribe Vandeae, in the subfamily Epidendroideae. The plant consists mainly of a network of photosynthetic roots on a tree trunk. Its habitat is moist, swampy forest in south-western Florida, and Caribbean islands such as Cuba.
+Dendrophylax runs applications on the Pi. It is the source of truth for the
+host: it stores each application's spec and its revisions, releases, secrets,
+snapshots and job history in its own Turso database and filesystem, and makes
+Docker and Caddy match. Cypress is only an interface to it, over a Unix socket.
 
-The species is endangered in the wild, and cultivation has proven exceptionally difficult, but while most attempts to raise seedlings into adult plants in sterile culture end in failure, some orchidists have in fact succeeded.
+It replaces `microflower` (Go). The decisions behind the rewrite are in the
+design record in the *new origami* project.
 
-Dendrophylax lindenii has been noted to form a symbiotic relationship with the fungus Thelophoraceae in order to gain nutrients and in turn provide sugars to the fungus. Due to the rare nature of these fungi, the ghost orchid cannot thrive in many ecosystems and is therefore considered rare.
+> *Dendrophylax lindenii*, the ghost orchid, is a leafless epiphyte: a network
+> of photosynthetic roots on a tree trunk, in swampy forest in south-western
+> Florida and Cuba.
 
+## How it works
+
+```text
+Cypress ──(Unix socket, JSON)──▶ dendrophylax
+                                   ├── state ──────── Turso (specs, revisions, releases, secrets, snapshots, jobs)
+                                   ├── jobs ───────── durable queue, one active job per application
+                                   ├── containers ─── Docker Engine API (hand-written client, API 1.44)
+                                   ├── builds ─────── `docker build` (the only host command)
+                                   ├── routing ────── Caddy admin API
+                                   └── files ──────── releases, data, snapshots under the data root
+```
+
+- **One spec per application, applied as jobs.** `PUT /v1/applications/:id`
+  stores a new revision and queues a `Reconcile` of that application only.
+  Removal is explicit: `desired: absent`. Nothing is torn down for being left
+  out of a list.
+- **Deploys are gated.** A changed revision starts as a *candidate* container
+  on the application's private network. Only when its health check passes is
+  it renamed into place; otherwise the previous runtime keeps running. Container
+  applications are stopped and snapshotted first, and their data is restored if
+  the candidate fails.
+- **Rollback** points the application at an earlier revision (its release and
+  config) and restores the snapshot that holds that revision's data.
+- **Offline restart.** On boot every stored application is reconciled from the
+  database, with no network or Cypress needed.
+- **Status is pushed** from Docker's `/events` stream.
+
+### Jobs
+
+`Reconcile`, `Restart`, `Snapshot`, `Restore`, `ResetData`, `Cleanup`, each
+with a payload typed for its kind. Job ids are UUID v7, so the queue is strictly
+FIFO. An application runs one job at a time and a host-wide job (cleanup) runs
+alone; heavy jobs (deploys, restores, cleanup) share a cap. Commands are refused
+with `409` while their application is busy; a reconcile always queues (joining
+an already-queued one). Jobs record a stage, message, result and event history,
+can be cancelled, and are marked failed if the daemon stopped while they ran.
+
+## Application spec
+
+```json
+{
+  "name": "Flowerpress",
+  "release": "rel_3f1c0a9e2b7d4c6a8e5f1b2c",
+  "desired": "running",
+  "visibility": "public",
+  "domains": [{ "hostname": "press.example.com", "primary": true }],
+  "health": { "path": "/healthz", "timeout_seconds": 30 },
+  "services": [
+    {
+      "name": "web",
+      "routed": true,
+      "persistent_path": "/data",
+      "env": [{ "name": "MODE", "value": "production" }],
+      "secrets": ["DATABASE_PASSWORD"]
+    }
+  ]
+}
+```
+
+- `desired`: `running`, `stopped` or `absent`.
+- `visibility`: `public`, `unlisted`, or `private` (routed domains answer 404).
+- `services` is a list with exactly one entry for now, the routed one, which
+  runs the release and listens on port 8080.
+- Container releases need a `persistent_path`; it is backed by
+  `applications/<id>/data` on the host. Static releases take none.
+- Secrets are files at `/run/secrets/<name>` (lower case), with
+  `<NAME>_FILE` set in the environment. Their values never leave Dendrophylax.
+- Containers also get `DENDROPHYLAX_APP_ID`, `DENDROPHYLAX_REVISION`,
+  `DENDROPHYLAX_RELEASE_ID`, `DENDROPHYLAX_RELEASE_VERSION` and
+  `DENDROPHYLAX_PRIMARY_DOMAIN`.
+
+Every container runs with a read-only root, no capabilities, no new privileges,
+a 64 MiB `/tmp`, and memory, CPU and PID limits.
+
+### Releases
+
+| Kind | How it is created | What runs |
+| --- | --- | --- |
+| `image` | `POST …/releases/image` with `image` and optional `digest` (`sha256:…`) | the image, pinned to the digest if given |
+| `static` | ZIP upload with `index.html` at its root (or in one top-level folder) | the static image serving the files read-only |
+| `source` | ZIP upload with a `Dockerfile` at its root (or in one top-level folder) | an image built on the host |
+
+Uploads stream into staging while being hashed, must match the SHA-256 given
+with them, are extracted safely (no `..`, absolute paths or symlinks; size,
+entry and CRC checks), and become immutable. A release is kept while any
+retained revision refers to it (unreferenced uploads get a 24 h grace period).
+
+## API
+
+All endpoints are JSON over the socket. Errors are `{"error": "..."}`.
+
+| Method | Path | |
+| --- | --- | --- |
+| GET | `/v1/status` | daemon, database, queue and Docker health |
+| GET | `/v1/applications` | specs with last known status |
+| GET, PUT | `/v1/applications/:id` | read, or store a new revision (202 + job) |
+| GET | `/v1/applications/:id/revisions` | revision history |
+| POST | `/v1/applications/:id/rollback` | `{"revision": n, "restore_data": true}` |
+| POST | `/v1/applications/:id/reconcile` | retry the current revision |
+| GET | `/v1/applications/:id/status` | live status with CPU and memory |
+| GET | `/v1/applications/:id/logs?tail=200` | container logs |
+| GET | `/v1/applications/:id/storage` | data size and snapshots |
+| POST | `/v1/applications/:id/restart` | |
+| POST | `/v1/applications/:id/snapshots` | `{"reason": "..."}` |
+| POST | `/v1/applications/:id/snapshots/:snapshot/restore` | |
+| POST | `/v1/applications/:id/data/reset` | `{"snapshot_first": true}` |
+| GET | `/v1/applications/:id/releases` | |
+| POST | `/v1/applications/:id/releases/image` | `{"image", "digest", "version"}` |
+| POST | `/v1/applications/:id/releases/archive?kind=static\|source&sha256=…&version=…` | ZIP body |
+| GET | `/v1/applications/:id/secrets` | names only |
+| PUT, DELETE | `/v1/applications/:id/secrets/:NAME` | `{"value": "..."}` |
+| GET | `/v1/applications/:id/jobs`, `/v1/jobs` | newest first |
+| GET | `/v1/jobs/:id`, `/v1/jobs/:id/events?after=&limit=` | |
+| POST | `/v1/jobs/:id/cancel` | |
+| POST | `/v1/cleanup` | |
+
+## CLI
+
+The same binary is the client. Run `dendrophylax help` for the full list.
+
+```sh
+sudo dendrophylax status
+sudo dendrophylax release app_… image ghcr.io/vysciera/flowerpress:1.4 --version 1.4
+sudo dendrophylax release app_… static dist.zip --version 2026-12-11
+echo -n 's3cret' | sudo dendrophylax secret app_… set DATABASE_PASSWORD
+sudo dendrophylax apply app_… spec.json
+sudo dendrophylax job <job-id> wait
+sudo dendrophylax app app_… logs 100
+sudo dendrophylax rollback app_… 3
+```
+
+## On the Pi
+
+```sh
+cargo build --release
+sudo deploy/bootstrap-pi.sh
+```
+
+The bootstrap script creates the directories, builds `dendrophylax-static:local`
+(`Dockerfile.static`), starts the `dendrophylax-caddy` container on the
+`dendrophylax-proxy` network (with its admin socket in
+`/run/dendrophylax/caddy`), installs the binary, the environment file
+(`deploy/dendrophylax.env.example` → `/etc/dendrophylax/dendrophylax.env`) and
+the systemd unit, and starts the service. Cypress joins `dendrophylax-proxy` and
+is served at `DENDROPHYLAX_MANAGEMENT_HOSTNAME`.
+
+Files on the host, under `DENDROPHYLAX_DATA_ROOT` (`/srv/nvme/apps/dendrophylax`):
+
+```text
+applications/<id>/data/                persistent data
+applications/<id>/snapshots/<id>.tar.gz
+applications/<id>/secrets/<generation>/
+releases/<id>/<release>/site/          static release
+releases/<id>/<release>/source.zip     source release
+staging/  builds/
+```
+
+## Development
+
+```sh
+cargo test     # Docker, Caddy and builds are faked; no daemon needed
+cargo clippy --all-targets
+```
+
+Docker sits behind a trait with an in-memory fake (`docker::fake`); the real
+Engine API client is tested against a fake daemon on a Unix socket, and the
+binary end to end in `tests/daemon.rs`.

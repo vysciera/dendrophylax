@@ -1,0 +1,30 @@
+[Unit]
+Description=Dendrophylax host runtime
+After=docker.service network-online.target srv-nvme.mount
+Wants=docker.service network-online.target
+RequiresMountsFor=/srv/nvme
+
+[Service]
+Type=simple
+User=root
+Group=root
+EnvironmentFile=-/etc/dendrophylax/dendrophylax.env
+ExecStart=/usr/local/bin/dendrophylax serve
+Restart=on-failure
+RestartSec=2s
+# Running jobs are asked to stop; anything still running is marked failed on the next start.
+TimeoutStopSec=90s
+# /run/dendrophylax holds the API socket; /run/dendrophylax/caddy is bind-mounted
+# into the Caddy container for its admin socket, so it must outlive restarts.
+RuntimeDirectory=dendrophylax dendrophylax/caddy
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+UMask=0077
+NoNewPrivileges=true
+ProtectHome=true
+ProtectSystem=full
+PrivateTmp=true
+ReadWritePaths=/srv/nvme/apps /run/dendrophylax /var/run/docker.sock
+
+[Install]
+WantedBy=multi-user.target

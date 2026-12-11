@@ -1,9 +1,10 @@
 # Dendrophylax Roadmap
 
-Clean-room Rust rewrite of `microflower`, using Turso for durable local-first state.
+Rust rewrite of `microflower`, using Turso for durable local-first state.
+Dendrophylax is the source of truth for the host; Cypress is an interface to it.
 
 ```text
-Microgarden
+Cypress
     │
     ▼
 Unix socket API
@@ -11,9 +12,10 @@ Unix socket API
     ▼
 Dendrophylax
     │
-    ├── jobs/state ───── Turso
-    ├── runtime ──────── Docker / Compose
-    ├── routing ──────── Caddy
+    ├── state/jobs ───── Turso
+    ├── runtime ──────── Docker Engine API (no compose)
+    ├── builds ───────── docker build (process runner)
+    ├── routing ──────── Caddy admin API
     ├── releases ─────── filesystem
     └── secrets ──────── host-owned
 ```
@@ -35,317 +37,192 @@ Dendrophylax
 - [x] `/v1/status`
 - [x] Unix socket server
 - [x] Database health check
+- [x] Configuration from the environment, absolute paths
 
 ## Phase 2 — Durable Job System
 
-> Current phase
-
-- [x] `Job`
-- [x] `NewJob`
-- [x] `JobKind`
-- [x] `JobStatus`
-- [x] `jobs` table
-- [x] `job_events` table
-- [x] `create_job()`
-- [x] `find_job()`
-- [x] `claim_next_job()`
-- [x] Atomic claim transaction
+- [x] `Job`, `NewJob`, `JobKind`, `JobStatus`
+- [x] Payload typed for its kind (`JobPayload`)
+- [x] `jobs` and `job_events` tables, `CHECK` on kind and status
+- [x] `create_job()` / `find_job()` / `claim_next_job()`
+- [x] Atomic claim transaction, explicit rollback
 - [x] Attempt tracking
-- [x] `StorageError`
-- [ ] `succeed_job()`
-- [ ] `fail_job()`
-- [ ] Legal state-transition tests
-- [ ] Job event querying
-- [ ] Stale/running-job recovery
-
-```text
-                 ┌───────────┐
-                 │  queued   │
-                 └─────┬─────┘
-                       │ claim
-                       ▼
-                 ┌───────────┐
-                 │  running  │
-                 └─────┬─────┘
-                       │
-              ┌────────┴────────┐
-              │                 │
-              ▼                 ▼
-        ┌───────────┐     ┌───────────┐
-        │ succeeded │     │  failed   │
-        └───────────┘     └───────────┘
-```
+- [x] `succeed_job()` / `fail_job()` / cancel
+- [x] Legal state-transition tests
+- [x] Job event querying
+- [x] Stale/running-job recovery
+- [x] Strict FIFO (UUID v7 ids)
+- [x] Pruning of old jobs and events
 
 ## Phase 3 — Worker Runtime
 
-- [ ] Worker abstraction
-- [ ] Executor trait
-- [ ] Polling loop
-- [ ] Graceful shutdown
-- [ ] Dispatch by `JobKind`
-- [ ] Success propagation
-- [ ] Failure propagation
-- [ ] Panic/task isolation
-- [ ] Recovery after daemon restart
+- [x] Worker abstraction, `Executor` trait
+- [x] Polling loop, wake on enqueue
+- [x] Graceful shutdown
+- [x] Dispatch by `JobKind`
+- [x] Success and failure propagation, results
+- [x] Panic/task isolation
+- [x] Recovery after daemon restart
+- [x] Worker pool with a heavy-job cap
 
 ## Phase 4 — API Contract
 
-- [ ] `POST /v1/jobs`
-- [ ] `GET /v1/jobs/:id`
-- [ ] `GET /v1/jobs/:id/events`
-- [ ] Request validation
-- [ ] Structured API errors
-- [ ] API versioning
-- [ ] Socket permissions
-- [ ] Microgarden client contract
+- [x] Application spec endpoints (`PUT /v1/applications/:id` → revision + `Reconcile`)
+- [x] Release upload
+- [x] `GET /v1/jobs/:id`, `/v1/jobs/:id/events`, cancel
+- [x] Command endpoints (restart, snapshot, restore, reset, cleanup, rollback)
+- [x] Request validation
+- [x] Structured API errors
+- [x] API versioning (`/v1`)
+- [x] Socket permissions (0660, configurable group)
+- [ ] Cypress client contract
 
-## Phase 5 — Host Process Boundary
+## Phase 5 — Process Runner
 
-- [ ] Constrained process runner
-- [ ] Command argument validation
-- [ ] stdout/stderr capture
-- [ ] Timeout handling
-- [ ] Cancellation
-- [ ] Prohibit arbitrary shell commands
-- [ ] Process execution tests
-
-```text
-API request
-    │
-    ▼
-domain operation
-    │
-    ▼
-known command enum
-    │
-    ▼
-process runner
-```
-
-Not:
-
-```text
-API request
-    │
-    ▼
-arbitrary shell string
-```
+- [x] Known-command enum (`Build`)
+- [x] stdout/stderr capture
+- [x] Timeout handling
+- [x] Cancellation
+- [x] No arbitrary shell commands
+- [x] Process execution tests
 
 ## Phase 6 — Container Runtime
 
-- [ ] Runtime trait
-- [ ] Docker availability probe
-- [ ] Image pull
-- [ ] `docker compose up`
-- [ ] `docker compose down`
-- [ ] Restart
-- [ ] Inspect/status
-- [ ] Logs
-- [ ] Container naming rules
-- [ ] Persistent volume handling
-- [ ] Resource limits
+- [x] Docker trait with a fake
+- [x] Engine API client over the socket (hyper, API pinned)
+- [x] Image pull with progress
+- [x] Create/start/stop/rename/remove, restart
+- [x] Inspect/status, stats
+- [x] Logs (demultiplexed)
+- [x] `/events` stream
+- [x] Container naming rules
+- [x] Persistent volume handling
+- [x] Resource limits
 
 ## Phase 7 — Release Model
 
-- [ ] `Release`
-- [ ] `Deployment`
-- [ ] Release repository
-- [ ] Staging directory
-- [ ] SHA-256 verification
-- [ ] Safe archive extraction
-- [ ] Immutable releases
-- [ ] Current-release pointer
-- [ ] Previous-release retention
-- [ ] Cleanup policy
-
-```text
-upload
-  ↓
-staging
-  ↓
-verify
-  ↓
-extract
-  ↓
-candidate release
-  ↓
-deploy
-```
+- [x] `Release` (static, image, source)
+- [x] Release repository
+- [x] Staging directory
+- [x] SHA-256 verification
+- [x] Safe archive extraction
+- [x] Immutable releases
+- [x] Current-release pointer (the current spec revision)
+- [x] Retention: kept while a retained revision refers to it
 
 ## Phase 8 — Container Deployment Pipeline
 
-- [ ] Deployment job payload
-- [ ] Prepare release
-- [ ] Pull image
-- [ ] Render Compose config
-- [ ] Start candidate
-- [ ] Record deployment state
-- [ ] Teardown failed candidate
+- [x] Reconcile job for one application
+- [x] Prepare release
+- [x] Pull image / build source
+- [x] Start candidate
+- [x] Record deployment state
+- [x] Teardown failed candidate
 
 ## Phase 9 — Health and Promotion
 
-- [ ] Health-check model
-- [ ] HTTP probes
-- [ ] TCP probes if needed
-- [ ] Retry/backoff
-- [ ] Startup grace period
-- [ ] Candidate promotion
-- [ ] Rollback to previous healthy release
-- [ ] Deployment events
-
-```text
-candidate
-    │
-    ▼
- health
- ┌──┴───┐
- │      │
-pass   fail
- │      │
- ▼      ▼
-promote rollback
-```
+- [x] HTTP probes (probe container on the app network)
+- [x] Retry until timeout
+- [x] Candidate promotion by rename
+- [x] Keep the previous runtime on failure
+- [x] Rollback to an earlier revision, with its data
+- [x] Deployment records
 
 ## Phase 10 — Static Deployments
 
-- [ ] Static release type
-- [ ] Artifact extraction
-- [ ] Static root management
-- [ ] Atomic release switch
-- [ ] Unavailable/fallback page
-- [ ] Cleanup
+- [x] Static release type
+- [x] Artifact extraction
+- [x] Static server (`dendrophylax serve-static`)
+- [x] Atomic release switch
+- [x] Unavailable page (503 route)
 
 ## Phase 11 — Caddy Integration
 
-- [ ] Caddy admin client
-- [ ] Route creation
-- [ ] Route update
-- [ ] Route removal
-- [ ] Static targets
-- [ ] Container targets
-- [ ] Wildcard/subdomain handling
-- [ ] Rollback-safe configuration changes
+- [x] Caddy admin client
+- [x] Managed routes rendered from stored specs
+- [x] Container and static targets
+- [x] Private and unavailable routes
+- [x] Only reload on change
 
 ## Phase 12 — Registry + Secrets
 
-- [ ] Image-reference validation
-- [ ] GHCR/public registry support
-- [ ] Private registry credentials
-- [ ] Environment variables
-- [ ] Encrypted secrets
-- [ ] Host-owned secret storage
-- [ ] Prevent secrets from entering logs
-- [ ] Controlled injection into containers
+- [x] Image-reference validation
+- [x] GHCR/public registry support
+- [x] Private registry credentials (GHCR)
+- [x] Environment variables
+- [x] Host-owned secret storage
+- [x] Secrets kept out of logs and API responses
+- [x] Read-only secret files in containers
+- [ ] Encrypted secrets at rest
 
 ## Phase 13 — Turso Local-First Synchronization
 
-- [ ] Local DB remains authoritative for host execution
+- [x] Local DB remains authoritative for host execution
 - [ ] Configure Turso Cloud replica
-- [ ] Explicit `push()`
-- [ ] Explicit `pull()`
-- [ ] Sync policy
-- [ ] Offline behavior
-- [ ] Conflict policy
+- [ ] Explicit `push()` / `pull()`
+- [ ] Sync policy, offline behavior, conflict policy
 - [ ] Sync status/diagnostics
 
-Design invariant:
+Design invariant: Turso Cloud adds durability and visibility, never becomes a
+prerequisite for controlling the host.
 
-```text
-Internet down
-     │
-     ▼
-Dendrophylax still works
-     │
-     ├── jobs
-     ├── deployments
-     ├── rollback
-     └── local administration
-```
+## Phase 14 — Snapshots and Storage
 
-Turso Cloud should add durability and visibility, not become a prerequisite for controlling the host.
+- [x] tar.gz snapshots keeping modes and ownership
+- [x] Pre-deploy, pre-rollback, pre-reset and pre-remove snapshots
+- [x] Restore and data reset commands
+- [x] Retention
+- [x] Storage view
 
-## Phase 14 — Observability and Maintenance
+## Phase 15 — Source Builds
 
-- [ ] Structured tracing
-- [ ] Job history
-- [ ] Deployment history
-- [ ] Runtime logs
-- [ ] Diagnostics endpoint
-- [ ] Disk usage
-- [ ] Cleanup jobs
-- [ ] Orphan detection
+- [x] Source ZIP releases
+- [x] Build through the process runner, output in job events
+- [x] Isolated Docker client state per build
+
+## Phase 16 — Observability and Maintenance
+
+- [x] Structured tracing
+- [x] Job history and deployment records
+- [x] Runtime logs
+- [x] Disk usage
+- [x] Periodic cleanup jobs
+- [x] Orphan detection
 - [ ] Database integrity checks
 
-## Phase 15 — Security Hardening
+## Phase 17 — Security Hardening
 
-- [ ] Unix socket ownership/mode
-- [ ] Path traversal protection
-- [ ] Canonical path checks
-- [ ] Archive bomb limits
-- [ ] Argument validation
-- [ ] Environment sanitization
-- [ ] Privilege review
-- [ ] systemd hardening
-- [ ] Filesystem permission audit
+- [x] Unix socket ownership/mode
+- [x] Path traversal protection, canonical path checks
+- [x] Archive bomb limits
+- [x] Argument validation
+- [x] Locked-down containers
+- [x] systemd hardening
+- [ ] Caller identity on the socket (`SO_PEERCRED`)
 
-## Phase 16 — systemd / Pi Deployment
+## Phase 18 — systemd / Pi Deployment
 
-- [ ] `dendrophylax.service`
-- [ ] `/run/dendrophylax/`
-- [ ] Persistent state directory
-- [ ] Startup recovery
-- [ ] Shutdown handling
-- [ ] Restart policy
-- [ ] Log integration
-- [ ] Pi install/bootstrap script
+- [x] `dendrophylax.service`
+- [x] `/run/dendrophylax/`
+- [x] Persistent state directory
+- [x] Startup recovery and boot reconcile
+- [x] Shutdown handling
+- [x] Pi bootstrap script
 
-## Phase 17 — Microgarden Integration
+## Phase 19 — Cypress Becomes a Thin Client
 
-- [ ] Rust API contract finalized
-- [ ] Microgarden Dendrophylax client
-- [ ] Deploy via Dendrophylax
-- [ ] Restart/remove via Dendrophylax
-- [ ] Job status UI
-- [ ] Deployment events UI
+- [ ] Cypress Dendrophylax client
+- [ ] Deploy, restart, remove via Dendrophylax
+- [ ] Job status and deployment events UI
 - [ ] Logs
-- [ ] Remove Microflower-specific code
+- [ ] Remove Cypress's application state
 
-## Phase 18 — Cutover
+## Phase 20 — Cutover
 
-- [ ] Run Microflower and Dendrophylax side-by-side in testing
+- [ ] Import specs from Microgarden's database
+- [ ] Run Microflower and Dendrophylax side by side in testing
 - [ ] Deploy Flowerpress through Dendrophylax
-- [ ] Test static deployment
-- [ ] Test private image
-- [ ] Test persistent volumes
-- [ ] Simulate health failure
-- [ ] Simulate network loss
-- [ ] Simulate daemon restart mid-job
+- [ ] Test static deployment, private image, persistent volumes
+- [ ] Simulate health failure, network loss, daemon restart mid-job
 - [ ] Verify rollback
-- [ ] Switch Microgarden permanently
 - [ ] Retire Microflower
-
-## Immediate Path
-
-```text
-NOW
- │
- ├─ succeed_job()
- ├─ fail_job()
- ├─ transition tests
- │
- ▼
-worker
- │
- ▼
-API job submission
- │
- ▼
-process runner
- │
- ▼
-Docker
-```
-
-## First Major Milestone
-
-The first meaningful Dendrophylax milestone is reached when a fake deployment job can be submitted through the Unix socket, claimed by a worker, executed by a stub executor, and persisted with complete event history without involving Docker.
