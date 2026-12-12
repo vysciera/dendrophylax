@@ -1,0 +1,7 @@
+[Unit]
+Description=Dendrophylax health check
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/dendrophylax/alert.env
+ExecStart=/usr/local/lib/dendrophylax/check-health.sh

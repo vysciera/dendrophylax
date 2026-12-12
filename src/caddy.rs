@@ -126,6 +126,11 @@ pub fn render(management: &ManagementRoute, apps: &[RoutedApp<'_>]) -> String {
                 .filter(|d| d.enabled)
                 .map(move |d| (normalize_hostname(&d.hostname), app))
         })
+        // Validation refuses these; never let one take the management site down.
+        .filter(|(host, _)| {
+            let management = normalize_hostname(&management.hostname);
+            host != &management && !host.ends_with(&format!(".{management}"))
+        })
         .collect();
     routes.sort_by(|a, b| a.0.cmp(&b.0));
     routes.dedup_by(|a, b| a.0 == b.0);

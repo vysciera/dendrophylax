@@ -77,9 +77,10 @@ impl Releases {
         upload: StagedUpload,
         expected_sha256: &str,
         version: Option<String>,
+        notes: Option<String>,
     ) -> Result<Release, ReleaseError> {
         let result = self
-            .stage_archive(app_id, kind, &upload, expected_sha256, version)
+            .stage_archive(app_id, kind, &upload, expected_sha256, version, notes)
             .await;
         let _ = fs::remove_file(&upload.path);
         result
@@ -92,6 +93,7 @@ impl Releases {
         upload: &StagedUpload,
         expected_sha256: &str,
         version: Option<String>,
+        notes: Option<String>,
     ) -> Result<Release, ReleaseError> {
         let expected = expected_sha256.trim().trim_start_matches("sha256:").to_ascii_lowercase();
         if !is_hex_digest(&expected) {
@@ -113,6 +115,7 @@ impl Releases {
                 ArchiveKind::Source => ReleaseSource::Source,
             },
             version,
+            notes: clean_notes(notes)?,
             sha256: Some(upload.sha256.clone()),
             size_bytes: upload.size as i64,
             created_at: now_ms(),
@@ -141,6 +144,7 @@ impl Releases {
         image: &str,
         digest: Option<String>,
         version: Option<String>,
+        notes: Option<String>,
     ) -> Result<Release, ReleaseError> {
         validate_image_ref(image).map_err(ReleaseError::Invalid)?;
         let digest = digest.map(|d| d.trim().to_ascii_lowercase()).filter(|d| !d.is_empty());
@@ -158,6 +162,7 @@ impl Releases {
                 digest,
             },
             version: clean_version(version)?,
+            notes: clean_notes(notes)?,
             sha256: None,
             size_bytes: 0,
             created_at: now_ms(),
@@ -168,9 +173,78 @@ impl Releases {
 
 }
 
+impl Releases {
+    /// Copies a release to another application (for clone): a new id, the
+    /// same source, and for archive releases a copy of the files.
+    pub async fn copy_to(&self, release: &Release, app_id: &str) -> Result<Release, ReleaseError> {
+        let copy = Release {
+            id: new_release_id(),
+            app_id: app_id.to_string(),
+            created_at: now_ms(),
+            ..release.clone()
+        };
+        if release.sha256.is_some() {
+            let from = self.layout.release_dir(&release.app_id, &release.id);
+            let to = self.layout.release_dir(app_id, &copy.id);
+            let staged = self.layout.staging().join(format!("copy-{}", copy.id));
+            tokio::task::spawn_blocking(move || -> Result<(), ReleaseError> {
+                let result = (|| {
+                    copy_tree(&from, &staged)?;
+                    make_read_only(&staged)?;
+                    fs::create_dir_all(to.parent().expect("release dir has a parent"))?;
+                    fs::rename(&staged, &to)
+                })();
+                if result.is_err() {
+                    remove_release_dir(&staged);
+                }
+                result.map_err(ReleaseError::from)
+            })
+            .await
+            .map_err(|e| ReleaseError::Invalid(format!("copy task failed: {e}")))??;
+        }
+        if let Err(error) = self.store.insert_release(copy.clone()).await {
+            remove_release_files(&self.layout, &copy);
+            return Err(error.into());
+        }
+        Ok(copy)
+    }
+
+    /// Deletes a release's files and record. The caller checks it is unused.
+    pub async fn delete(&self, release: &Release) -> Result<(), ReleaseError> {
+        self.store.delete_release(release.id.clone()).await?;
+        remove_release_files(&self.layout, release);
+        Ok(())
+    }
+}
+
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(to)?;
+    fs::set_permissions(to, fs::Permissions::from_mode(0o755))?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let target = to.join(entry.file_name());
+        if kind.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else if kind.is_file() {
+            fs::copy(entry.path(), &target)?;
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o644))?;
+        }
+    }
+    Ok(())
+}
+
 /// Deletes a release's files (they are read-only on disk).
 pub fn remove_release_files(layout: &Layout, release: &Release) {
     remove_release_dir(&layout.release_dir(&release.app_id, &release.id));
+}
+
+fn clean_notes(notes: Option<String>) -> Result<Option<String>, ReleaseError> {
+    let notes = notes.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    if notes.as_ref().is_some_and(|n| n.len() > 2000 || n.contains('\0')) {
+        return Err(ReleaseError::Invalid("notes must be at most 2000 characters".into()));
+    }
+    Ok(notes)
 }
 
 fn clean_version(version: Option<String>) -> Result<Option<String>, ReleaseError> {

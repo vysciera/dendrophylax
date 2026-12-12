@@ -23,7 +23,12 @@ use crate::{
 pub async fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     fs::create_dir_all(&config.state_dir)?;
     fs::set_permissions(&config.state_dir, fs::Permissions::from_mode(0o700))?;
-    let store = Arc::new(Store::local(config.database_path()).await?);
+    let secret_box = crate::secretbox::SecretBox::load_or_create(&config.secret_key_file)?;
+    let (store, migrated) = Store::local_encrypted(&config.database_path(), secret_box).await?;
+    let store = Arc::new(store);
+    if migrated > 0 {
+        tracing::info!(migrated, "encrypted secrets stored before encryption at rest");
+    }
     let _ = fs::set_permissions(config.database_path(), fs::Permissions::from_mode(0o600));
     let interrupted = store.recover_interrupted_jobs().await?;
     if interrupted > 0 {
@@ -68,6 +73,15 @@ pub async fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let pool = tokio::spawn(Arc::clone(&worker).run(shutdown_rx.clone()));
     let events = tokio::spawn(Arc::clone(&runtime).watch_events(shutdown_rx.clone()));
+    let backups = config.backup_interval.map(|interval| {
+        tokio::spawn(periodic_backup(
+            Arc::clone(&store),
+            config.backup_dir.clone(),
+            config.backup_retention,
+            interval,
+            shutdown_rx.clone(),
+        ))
+    });
     let cleanup = tokio::spawn(periodic_cleanup(
         Arc::clone(&store),
         Arc::clone(&control),
@@ -78,7 +92,8 @@ pub async fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     let releases = Arc::new(Releases::new(layout, Arc::clone(&store)));
     let state = AppState::new(Arc::clone(&store), Arc::clone(&control))
         .with_host(Arc::clone(&runtime), releases)
-        .with_max_upload(config.max_upload_bytes);
+        .with_max_upload(config.max_upload_bytes)
+        .with_backups(config.backup_dir.clone(), config.backup_retention);
     let listener = bind_socket(&config.socket, config.socket_group)?;
     tracing::info!(socket = %config.socket.display(), "dendrophylax listening");
 
@@ -91,6 +106,9 @@ pub async fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     pool.await??;
     let _ = events.await;
     let _ = cleanup.await;
+    if let Some(backups) = backups {
+        let _ = backups.await;
+    }
     let _ = fs::remove_file(&config.socket);
     Ok(())
 }
@@ -124,6 +142,25 @@ async fn periodic_cleanup(store: Arc<Store>, control: Arc<JobControl>, interval:
             Ok(_) => control.wake(),
             Err(StorageError::Conflict(_)) => tracing::debug!("cleanup skipped: other jobs are active"),
             Err(error) => tracing::warn!(%error, "could not queue cleanup"),
+        }
+    }
+}
+
+async fn periodic_backup(
+    store: Arc<Store>,
+    dir: std::path::PathBuf,
+    retention: usize,
+    interval: Duration,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(interval) => {}
+            _ = shutdown.changed() => return,
+        }
+        match crate::backup::create(&store, &dir, retention).await {
+            Ok(backup) => tracing::info!(path = %backup.path, "database backup complete"),
+            Err(error) => tracing::error!(%error, "database backup failed"),
         }
     }
 }

@@ -47,6 +47,7 @@ impl From<StorageError> for ApiError {
     fn from(error: StorageError) -> Self {
         match error {
             StorageError::Conflict(message) => Self::conflict(message),
+            StorageError::Precondition(message) => Self::new(StatusCode::PRECONDITION_FAILED, message),
             StorageError::NotFound(_) | StorageError::JobNotFound(_) => Self::not_found(error.to_string()),
             StorageError::InvalidTransition { .. } => Self::conflict(error.to_string()),
             other => {

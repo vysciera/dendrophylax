@@ -93,7 +93,7 @@ impl Host {
         std::fs::write(&path, &bytes).unwrap();
         let sha = digest_hex(&bytes);
         self.releases
-            .create_from_archive(app, kind, StagedUpload { path, sha256: sha.clone(), size: bytes.len() as u64 }, &sha, Some("1.0".into()))
+            .create_from_archive(app, kind, StagedUpload { path, sha256: sha.clone(), size: bytes.len() as u64 }, &sha, Some("1.0".into()), None)
             .await
             .unwrap()
     }
@@ -112,7 +112,7 @@ impl Host {
     }
 
     pub async fn image_release(&self, app: &str, image: &str) -> Release {
-        self.releases.create_image(app, image, None, None).await.unwrap()
+        self.releases.create_image(app, image, None, None, None).await.unwrap()
     }
 
     /// Stores a spec and runs the reconcile it queues.

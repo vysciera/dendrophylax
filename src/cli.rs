@@ -22,13 +22,18 @@ usage: dendrophylax [serve]                      run the daemon
        dendrophylax snapshot <id> [REASON]
        dendrophylax restore <id> <snapshot>
        dendrophylax reset-data <id> [--no-snapshot]
-       dendrophylax release <id> static|source <file.zip> [--version V]
-       dendrophylax release <id> image <ref> [--digest sha256:...] [--version V]
+       dendrophylax release <id> static|source <file.zip> [--version V] [--notes N]
+       dendrophylax release <id> image <ref> [--digest sha256:...] [--version V] [--notes N]
+       dendrophylax release <id> rm <release>
+       dendrophylax clone <id> <new name> [--slug S] [--domain HOST] [--no-secrets]
        dendrophylax secret <id> set <NAME>          (value read from stdin)
        dendrophylax secret <id> rm <NAME>
        dendrophylax jobs [app-id]
        dendrophylax job <id> [events|cancel|wait]
        dendrophylax cleanup
+       dendrophylax backup | backups
+       dendrophylax verify-backup <dir>
+       dendrophylax restore-backup <dir>            (with the daemon stopped)
        dendrophylax version
 socket: $DENDROPHYLAX_SOCKET (default /run/dendrophylax/dendrophylax.sock)";
 
@@ -134,7 +139,13 @@ pub async fn run(args: &[String]) -> Result<(), String> {
         "release" => {
             let base = app_path(arg(1)?);
             let version = flag(args, "--version");
+            let notes = flag(args, "--notes");
             match arg(2)? {
+                "rm" => {
+                    let release = crate::docker::client::encode(arg(3)?);
+                    client.call(Method::DELETE, &format!("{base}/releases/{release}"), Body::Empty).await?;
+                    json!({"deleted": arg(3)?})
+                }
                 kind @ ("static" | "source") => {
                     let file = arg(3)?;
                     let bytes = std::fs::read(file).map_err(|e| format!("read {file}: {e}"))?;
@@ -143,6 +154,9 @@ pub async fn run(args: &[String]) -> Result<(), String> {
                     if let Some(version) = version {
                         path.push_str(&format!("&version={}", crate::docker::client::encode(&version)));
                     }
+                    if let Some(notes) = notes {
+                        path.push_str(&format!("&notes={}", crate::docker::client::encode(&notes)));
+                    }
                     let body = Body::Bytes { content_type: "application/zip", data: bytes.into() };
                     client.call(Method::POST, &path, body).await?
                 }
@@ -150,7 +164,7 @@ pub async fn run(args: &[String]) -> Result<(), String> {
                     client
                         .post(
                             &format!("{base}/releases/image"),
-                            json!({"image": arg(3)?, "digest": flag(args, "--digest"), "version": version}),
+                            json!({"image": arg(3)?, "digest": flag(args, "--digest"), "version": version, "notes": notes}),
                         )
                         .await?
                 }
@@ -188,6 +202,39 @@ pub async fn run(args: &[String]) -> Result<(), String> {
             }
         }
         "cleanup" => client.post("/v1/cleanup", json!({})).await?,
+        "clone" => {
+            let domains: Vec<Value> = args
+                .windows(2)
+                .filter(|w| w[0] == "--domain")
+                .map(|w| json!({"hostname": w[1], "primary": true}))
+                .take(1)
+                .collect();
+            client
+                .post(
+                    &format!("{}/clone", app_path(arg(1)?)),
+                    json!({
+                        "name": arg(2)?,
+                        "slug": flag(args, "--slug"),
+                        "domains": domains,
+                        "copy_secrets": !args.iter().any(|a| a == "--no-secrets"),
+                    }),
+                )
+                .await?
+        }
+        "backup" => client.post("/v1/backups", json!({})).await?,
+        "backups" => client.get("/v1/backups").await?,
+        "verify-backup" => {
+            let manifest = crate::backup::verify(std::path::Path::new(arg(1)?))?;
+            json!({"verified": arg(1)?, "manifest": manifest})
+        }
+        "restore-backup" => {
+            if client.get("/v1/status").await.is_ok() {
+                return Err("stop the daemon first: sudo systemctl stop dendrophylax".into());
+            }
+            let config = crate::config::Config::from_env()?;
+            let restored = crate::backup::restore(std::path::Path::new(arg(1)?), &config.database_path())?;
+            json!({"restored": restored})
+        }
         "help" | "--help" | "-h" => {
             println!("{USAGE}");
             return Ok(());

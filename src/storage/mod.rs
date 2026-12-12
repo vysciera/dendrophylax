@@ -13,12 +13,15 @@ pub use secrets::SecretInfo;
 
 use std::{future::Future, path::Path, pin::Pin};
 
+use crate::secretbox::SecretBox;
+
 use tokio::sync::Mutex;
 use turso::{Builder, Connection, Database, transaction::TransactionBehavior};
 
 pub struct Store {
     _database: Database,
     connection: Mutex<Connection>,
+    secret_box: Option<SecretBox>,
 }
 
 type TxFuture<'c, T> = Pin<Box<dyn Future<Output = Result<T, StorageError>> + Send + 'c>>;
@@ -47,7 +50,63 @@ impl Store {
         Ok(Self {
             _database: database,
             connection: Mutex::new(connection),
+            secret_box: None,
         })
+    }
+
+    /// Opens the database at `path` with secrets encrypted at rest. Secrets
+    /// stored in plaintext are encrypted, and the file is then rewritten so the
+    /// old values do not linger in freed pages. Returns how many were migrated.
+    pub async fn local_encrypted(path: &Path, secret_box: SecretBox) -> Result<(Self, usize), StorageError> {
+        let store = Self::local(path).await?.with_secret_box(secret_box.clone());
+        let migrated = store.encrypt_stored_secrets().await?;
+        if migrated == 0 {
+            return Ok((store, 0));
+        }
+        let rewritten = path.with_extension("db.rewrite");
+        let _ = std::fs::remove_file(&rewritten);
+        store.backup_into(&rewritten).await?;
+        drop(store);
+        for suffix in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+            let _ = std::fs::remove_file(format!("{}{suffix}", rewritten.display()));
+        }
+        std::fs::rename(&rewritten, path).map_err(|e| StorageError::Corrupt(format!("replace database: {e}")))?;
+        Ok((Self::local(path).await?.with_secret_box(secret_box), migrated))
+    }
+
+    /// Encrypts secret values at rest from now on.
+    pub fn with_secret_box(mut self, secret_box: SecretBox) -> Self {
+        self.secret_box = Some(secret_box);
+        self
+    }
+
+    pub(crate) fn secret_box(&self) -> Option<&SecretBox> {
+        self.secret_box.as_ref()
+    }
+
+    /// Writes a consistent copy of the database to `target` (which must not exist).
+    pub async fn backup_into(&self, target: &Path) -> Result<(), StorageError> {
+        let target = target.to_string_lossy().replace('\'', "''");
+        let connection = self.connection.lock().await;
+        connection.execute(&format!("VACUUM INTO '{target}'"), ()).await?;
+        Ok(())
+    }
+
+
+    /// Runs SQLite's integrity check; `Ok(())` when the database is sound.
+    pub async fn integrity_check(&self) -> Result<(), StorageError> {
+        let connection = self.connection.lock().await;
+        let mut rows = connection.query("PRAGMA integrity_check", ()).await?;
+        let result: String = match rows.next().await? {
+            Some(row) => row.get(0)?,
+            None => String::new(),
+        };
+        if result == "ok" {
+            Ok(())
+        } else {
+            Err(StorageError::Corrupt(format!("integrity check failed: {result}")))
+        }
     }
 
     pub async fn ping(&self) -> Result<(), StorageError> {

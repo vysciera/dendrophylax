@@ -132,7 +132,7 @@ pub struct Runtime {
     pub(crate) runner: Arc<dyn Runner>,
     pub(crate) caddy: Arc<dyn CaddyAdmin>,
     pub(crate) layout: Layout,
-    pub(crate) settings: Settings,
+    pub settings: Settings,
     statuses: RwLock<HashMap<String, RuntimeStatus>>,
     paused: Mutex<HashMap<String, Paused>>,
     routes: tokio::sync::Mutex<bool>,

@@ -39,6 +39,8 @@ pub struct AppState {
     pub runtime: Option<Arc<Runtime>>,
     pub releases: Option<Arc<Releases>>,
     pub max_upload_bytes: u64,
+    /// Where `POST /v1/backups` writes, and how many it keeps.
+    pub backups: Option<(std::path::PathBuf, usize)>,
 }
 
 impl AppState {
@@ -50,7 +52,18 @@ impl AppState {
             runtime: None,
             releases: None,
             max_upload_bytes: 256 << 20,
+            backups: None,
         }
+    }
+
+    pub fn with_backups(mut self, dir: std::path::PathBuf, retention: usize) -> Self {
+        self.backups = Some((dir, retention));
+        self
+    }
+
+    /// The management hostname app domains must stay clear of.
+    pub(crate) fn management_hostname(&self) -> Option<&str> {
+        self.runtime.as_ref().map(|r| r.settings.management.hostname.as_str())
     }
 
     pub fn with_host(mut self, runtime: Arc<Runtime>, releases: Arc<Releases>) -> Self {
@@ -124,6 +137,8 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/applications/{id}", get(apps::get).put(apps::put_spec))
         .route("/v1/applications/{id}/revisions", get(apps::revisions))
         .route("/v1/applications/{id}/rollback", post(apps::rollback))
+        .route("/v1/applications/{id}/clone", post(apps::clone))
+        .route("/v1/backups", get(status::list_backups).post(status::create_backup))
         .route("/v1/applications/{id}/reconcile", post(apps::reconcile))
         .route("/v1/applications/{id}/status", get(apps::status))
         .route("/v1/applications/{id}/logs", get(apps::logs))
@@ -136,6 +151,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/applications/{id}/releases", get(releases::list))
         .route("/v1/applications/{id}/releases/image", post(releases::create_image))
         .route("/v1/applications/{id}/releases/archive", post(releases::upload_archive))
+        .route("/v1/applications/{id}/releases/{release}", axum::routing::delete(releases::delete))
         .route("/v1/applications/{id}/secrets", get(secrets::list))
         .route("/v1/applications/{id}/secrets/{name}", put(secrets::set).delete(secrets::delete))
         .fallback(|| async { ApiError::not_found("no such endpoint") })

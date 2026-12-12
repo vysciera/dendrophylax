@@ -15,6 +15,10 @@ const MIGRATIONS: &[Migration] = &[
         version: 2,
         sql: include_str!("../../migrations/0002_host_state.sql"),
     },
+    Migration {
+        version: 3,
+        sql: include_str!("../../migrations/0003_release_notes.sql"),
+    },
 ];
 
 pub async fn run(connection: &Connection) -> turso::Result<()> {

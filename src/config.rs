@@ -45,6 +45,12 @@ pub struct Config {
     pub job_workers: usize,
     pub heavy_jobs: usize,
     pub max_upload_bytes: u64,
+    /// Encrypts secrets at rest; created on first start. Keep it off the data disk.
+    pub secret_key_file: PathBuf,
+    pub backup_dir: PathBuf,
+    /// Zero disables automatic database backups.
+    pub backup_interval: Option<Duration>,
+    pub backup_retention: usize,
 }
 
 impl Config {
@@ -81,13 +87,15 @@ impl Config {
         };
 
         let data_root = path("DATA_ROOT", "/srv/nvme/apps/dendrophylax");
+        let state_dir = path("STATE_DIR", "/srv/nvme/apps/_system/dendrophylax");
         let config = Self {
             socket: path("SOCKET", "/run/dendrophylax/dendrophylax.sock"),
             socket_group: match get("SOCKET_GID") {
                 None => None,
                 Some(gid) => Some(gid.parse().map_err(|_| "DENDROPHYLAX_SOCKET_GID must be a group id")?),
             },
-            state_dir: path("STATE_DIR", "/srv/nvme/apps/_system/dendrophylax"),
+            backup_dir: get("BACKUP_DIR").map(PathBuf::from).unwrap_or_else(|| state_dir.join("backups")),
+            state_dir,
             docker_data_root: get("DOCKER_DATA_ROOT").map(PathBuf::from).unwrap_or_else(|| data_root.clone()),
             data_root,
             docker_socket: path("DOCKER_SOCKET", "/var/run/docker.sock"),
@@ -112,6 +120,12 @@ impl Config {
             job_workers: int("JOB_WORKERS", 2)?.clamp(1, 8) as usize,
             heavy_jobs: int("HEAVY_JOBS", 1)?.clamp(1, 8) as usize,
             max_upload_bytes: int("MAX_UPLOAD_BYTES", 256 * 1024 * 1024)? as u64,
+            secret_key_file: path("SECRET_KEY_FILE", "/etc/dendrophylax/secret.key"),
+            backup_interval: match get("BACKUP_INTERVAL").as_deref() {
+                Some("0" | "off") => None,
+                _ => Some(duration("BACKUP_INTERVAL", Duration::from_secs(24 * 3600))?),
+            },
+            backup_retention: int("BACKUP_RETENTION", 3)? as usize,
         };
         config.validate()?;
         Ok(config)
@@ -126,6 +140,7 @@ impl Config {
         vars.insert("DATA_ROOT".into(), at("data"));
         vars.insert("CADDY_ROOT".into(), at("caddy"));
         vars.insert("CADDY_ADMIN_SOCKET".into(), at("run/caddy-admin.sock"));
+        vars.insert("SECRET_KEY_FILE".into(), at("etc/secret.key"));
         Self::from_vars(&vars).expect("rooted configuration is valid")
     }
 
@@ -137,6 +152,8 @@ impl Config {
             ("DOCKER_DATA_ROOT", &self.docker_data_root),
             ("CADDY_ROOT", &self.caddy_root),
             ("CADDY_ADMIN_SOCKET", &self.caddy_admin_socket),
+            ("SECRET_KEY_FILE", &self.secret_key_file),
+            ("BACKUP_DIR", &self.backup_dir),
         ] {
             if !path.is_absolute() {
                 return Err(format!("DENDROPHYLAX_{name} must be an absolute path"));

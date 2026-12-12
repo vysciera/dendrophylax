@@ -2,15 +2,26 @@ use axum::{
     Json,
     body::Bytes,
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::domain::{
     job::JobPayload,
-    spec::{ApplicationSpec, DesiredState},
+    spec::{ApplicationSpec, DesiredState, Domain, valid_app_id},
 };
+
+/// Reads `If-Match: "<revision>"` (0 for an application that must not exist yet).
+fn expected_revision(headers: &HeaderMap) -> ApiResult<Option<i64>> {
+    let Some(value) = headers.get("if-match") else {
+        return Ok(None);
+    };
+    let text = value.to_str().unwrap_or_default().trim().trim_start_matches("W/").trim_matches('"');
+    text.parse::<i64>()
+        .map(Some)
+        .map_err(|_| ApiError::bad_request("If-Match must be a revision number"))
+}
 
 use super::{AppState, ApiError, ApiResult, optional_json, require_app_id, required_json};
 
@@ -44,10 +55,15 @@ pub async fn get(State(state): State<AppState>, Path(app_id): Path<String>) -> A
 pub async fn put_spec(
     State(state): State<AppState>,
     Path(app_id): Path<String>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     require_app_id(&app_id)?;
+    let expected = expected_revision(&headers)?;
     let spec: ApplicationSpec = required_json(&body)?;
+    if let Some(management) = state.management_hostname() {
+        spec.check_management_hostname(management).map_err(ApiError::unprocessable)?;
+    }
     let runtime_kind = match &spec.release {
         Some(release_id) => {
             let release = state
@@ -65,11 +81,91 @@ pub async fn put_spec(
         return Err(ApiError::not_found(format!("application {app_id} not found")));
     }
 
-    let revision = state.store.save_spec(app_id.clone(), spec).await?;
+    let revision = state.store.save_spec_if(app_id.clone(), spec, expected).await?;
     let (_, Json(queued)) = state
         .enqueue(JobPayload::Reconcile { app_id, restore_snapshot: None, retry: false })
         .await?;
     Ok((StatusCode::ACCEPTED, Json(json!({ "revision": revision, "job": queued["job"] }))))
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloneRequest {
+    /// The new application's id; generated when omitted.
+    #[serde(default)]
+    app_id: Option<String>,
+    name: String,
+    #[serde(default)]
+    slug: Option<String>,
+    #[serde(default)]
+    domains: Vec<Domain>,
+    #[serde(default = "default_true")]
+    copy_secrets: bool,
+    #[serde(default)]
+    desired: Option<DesiredState>,
+}
+
+/// Creates a new application from this one: same spec and release (copied),
+/// optionally the same secrets, new name and domains, empty data.
+pub async fn clone(
+    State(state): State<AppState>,
+    Path(app_id): Path<String>,
+    body: Bytes,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let source = state.application(&app_id).await?;
+    let request: CloneRequest = required_json(&body)?;
+    let new_id = request.app_id.unwrap_or_else(|| format!("app_{}", crate::util::token24()));
+    if !valid_app_id(&new_id) {
+        return Err(ApiError::unprocessable("app_id must look like app_<24 hex digits>"));
+    }
+    if state.store.get_application(new_id.clone()).await?.is_some() {
+        return Err(ApiError::conflict(format!("application {new_id} already exists")));
+    }
+    let release_id = source
+        .spec
+        .release
+        .clone()
+        .ok_or_else(|| ApiError::unprocessable("the source application has no release to clone"))?;
+    let release = state
+        .store
+        .get_release(release_id.clone())
+        .await?
+        .ok_or_else(|| ApiError::unprocessable(format!("release {release_id} is gone")))?;
+
+    let mut spec = source.spec.clone();
+    spec.name = request.name;
+    spec.slug = request.slug;
+    spec.domains = request.domains;
+    spec.desired = request.desired.unwrap_or(DesiredState::Running);
+    spec.validate(Some(release.source.runtime())).map_err(ApiError::unprocessable)?;
+    if let Some(management) = state.management_hostname() {
+        spec.check_management_hostname(management).map_err(ApiError::unprocessable)?;
+    }
+
+    let releases = state.releases()?;
+    let copy = releases.copy_to(&release, &new_id).await?;
+    spec.release = Some(copy.id.clone());
+    let revision = match state.store.save_spec_if(new_id.clone(), spec, Some(0)).await {
+        Ok(revision) => revision,
+        Err(error) => {
+            let _ = releases.delete(&copy).await;
+            return Err(error.into());
+        }
+    };
+    if request.copy_secrets {
+        state.store.copy_secrets(app_id.clone(), new_id.clone()).await?;
+    }
+    let (_, Json(queued)) = state
+        .enqueue(JobPayload::Reconcile { app_id: new_id.clone(), restore_snapshot: None, retry: false })
+        .await?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({ "application_id": new_id, "revision": revision, "release": copy, "job": queued["job"] })),
+    ))
 }
 
 pub async fn revisions(State(state): State<AppState>, Path(app_id): Path<String>) -> ApiResult<Json<Value>> {

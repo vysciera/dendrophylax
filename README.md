@@ -77,8 +77,16 @@ can be cancelled, and are marked failed if the daemon stopped while they ran.
   runs the release and listens on port 8080.
 - Container releases need a `persistent_path`; it is backed by
   `applications/<id>/data` on the host. Static releases take none.
-- Secrets are files at `/run/secrets/<name>` (lower case), with
-  `<NAME>_FILE` set in the environment. Their values never leave Dendrophylax.
+- `secrets` are files at `/run/secrets/<name>` (lower case), with
+  `<NAME>_FILE` set in the environment; `secret_env` injects them as plain
+  environment variables instead (visible in `docker inspect`, so prefer files).
+  Values never leave Dendrophylax, and are encrypted at rest (ChaCha20-Poly1305,
+  key in `/etc/dendrophylax/secret.key`, kept off the data disk).
+- `slug` (unique among live applications) and `description` are optional
+  metadata for Cypress. `DENDROPHYLAX_*` names are reserved.
+- Domains may not be, or sit under, the management hostname.
+- `PUT` accepts `If-Match: "<revision>"` (`"0"` for a new application) and
+  answers `412` if the spec changed since it was read.
 - Containers also get `DENDROPHYLAX_APP_ID`, `DENDROPHYLAX_REVISION`,
   `DENDROPHYLAX_RELEASE_ID`, `DENDROPHYLAX_RELEASE_VERSION` and
   `DENDROPHYLAX_PRIMARY_DOMAIN`.
@@ -111,6 +119,9 @@ All endpoints are JSON over the socket. Errors are `{"error": "..."}`.
 | GET | `/v1/applications/:id/revisions` | revision history |
 | POST | `/v1/applications/:id/rollback` | `{"revision": n, "restore_data": true}` |
 | POST | `/v1/applications/:id/reconcile` | retry the current revision |
+| POST | `/v1/applications/:id/clone` | `{"app_id", "name", "slug", "domains", "copy_secrets"}` |
+| DELETE | `/v1/applications/:id/releases/:release` | only if no retained revision uses it |
+| GET, POST | `/v1/backups` | list, or take a database backup now |
 | GET | `/v1/applications/:id/status` | live status with CPU and memory |
 | GET | `/v1/applications/:id/logs?tail=200` | container logs |
 | GET | `/v1/applications/:id/storage` | data size and snapshots |

@@ -23,3 +23,6 @@ uuid = { version = "1.26.0", features = ["v4", "v7", "serde"] }
 
 [dev-dependencies]
 tower = { version = "0.5.3", features = ["util"] }
+
+[profile.release]
+strip = true

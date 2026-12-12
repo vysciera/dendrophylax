@@ -33,4 +33,8 @@ pub enum StorageError {
 
     #[error("{0} not found")]
     NotFound(String),
+
+    /// The caller's expected revision is not the current one.
+    #[error("{0}")]
+    Precondition(String),
 }

@@ -50,6 +50,8 @@ pub struct Release {
     pub source: ReleaseSource,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
     /// SHA-256 (hex) of the uploaded archive, for archive releases.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,

@@ -1,5 +1,6 @@
 //! Small helpers kept in-tree instead of pulling crates for them.
 
+pub mod aead;
 pub mod sha256;
 
 use std::time::{SystemTime, UNIX_EPOCH};

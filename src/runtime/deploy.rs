@@ -35,7 +35,10 @@ pub(crate) struct Plan {
     pub image: String,
     /// Hash of everything that shapes the container; equal keys need no redeploy.
     pub key: String,
+    /// Secrets mounted as files.
     pub secrets: Vec<(String, String)>,
+    /// Secrets injected as environment variables.
+    pub secret_env: Vec<(String, String)>,
     pub health_path: Option<String>,
     pub health_timeout: u32,
 }
@@ -289,20 +292,21 @@ impl Runtime {
         };
         let service = spec.routed_service().ok_or_else(|| fail("the spec has no routed service"))?;
         let stored = self.store.secret_values(app.id.clone()).await?;
-        let mut secrets = Vec::new();
-        for name in &service.secrets {
-            let value = stored
+        let lookup = |name: &String| {
+            stored
                 .iter()
                 .find(|(n, _)| n == name)
-                .map(|(_, v)| v.clone())
-                .ok_or_else(|| fail(format!("secret {name} is not set")))?;
-            secrets.push((name.clone(), value));
-        }
+                .map(|(_, v)| (name.clone(), v.clone()))
+                .ok_or_else(|| fail(format!("secret {name} is not set")))
+        };
+        let secrets = service.secrets.iter().map(lookup).collect::<Result<Vec<_>, _>>()?;
+        let secret_env = service.secret_env.iter().map(lookup).collect::<Result<Vec<_>, _>>()?;
         let fingerprint = json!({
             "spec": spec,
             "release": release,
             "image": image,
             "secrets": secrets.iter().map(|(n, v)| (n.clone(), digest_hex(v.as_bytes()))).collect::<Vec<_>>(),
+            "secret_env": secret_env.iter().map(|(n, v)| (n.clone(), digest_hex(v.as_bytes()))).collect::<Vec<_>>(),
             "limits": [self.settings.memory_bytes, self.settings.nano_cpus, self.settings.pids_limit],
             "static_image": self.settings.static_image,
         });
@@ -323,6 +327,7 @@ impl Runtime {
             image,
             key: hasher.finish_hex(),
             secrets,
+            secret_env,
             health_path,
         })
     }
@@ -359,6 +364,9 @@ impl Runtime {
                 let mut env: Vec<String> = service.env.iter().map(|v| format!("{}={}", v.name, v.value)).collect();
                 for (name, _) in &plan.secrets {
                     env.push(format!("{name}_FILE={SECRETS_MOUNT}/{}", name.to_ascii_lowercase()));
+                }
+                for (name, value) in &plan.secret_env {
+                    env.push(format!("{name}={value}"));
                 }
                 env.push(format!("DENDROPHYLAX_APP_ID={}", plan.app_id));
                 env.push(format!("DENDROPHYLAX_REVISION={}", plan.revision));

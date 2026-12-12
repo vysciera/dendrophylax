@@ -80,6 +80,10 @@ pub struct Service {
     /// with `<NAME>_FILE` set in the environment.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secrets: Vec<String>,
+    /// Names of application secrets injected as environment variables. Prefer
+    /// `secrets` (files): environment values are visible in `docker inspect`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_env: Vec<String>,
     /// The container directory backed by the application's persistent data.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persistent_path: Option<String>,
@@ -91,6 +95,11 @@ pub struct Service {
 #[serde(deny_unknown_fields)]
 pub struct ApplicationSpec {
     pub name: String,
+    /// Short unique handle, used by Cypress (confirmations, clone names).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     /// The release this revision runs. Required unless the application is absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release: Option<String>,
@@ -130,6 +139,14 @@ impl ApplicationSpec {
         let name = self.name.trim();
         if name.is_empty() || name.len() > 100 || name.chars().any(char::is_control) {
             return Err("name must be 1-100 printable characters".into());
+        }
+        if let Some(slug) = &self.slug {
+            validate_slug(slug)?;
+        }
+        if let Some(description) = &self.description
+            && (description.len() > 2000 || description.contains('\0'))
+        {
+            return Err("description must be at most 2000 characters".into());
         }
         match (&self.release, self.desired) {
             (None, DesiredState::Running | DesiredState::Stopped) => {
@@ -173,6 +190,15 @@ impl ApplicationSpec {
                 return Err(format!("environment variable {secret}_FILE clashes with a secret"));
             }
         }
+        for secret in &service.secret_env {
+            validate_secret_name(secret)?;
+            if !secret_names.insert(secret.as_str()) {
+                return Err(format!("secret {secret} is listed twice"));
+            }
+            if env_names.contains(secret.as_str()) {
+                return Err(format!("environment variable {secret} clashes with a secret"));
+            }
+        }
         if let Some(path) = &service.persistent_path {
             validate_persistent_path(path)?;
         }
@@ -182,6 +208,7 @@ impl ApplicationSpec {
                 if service.persistent_path.is_some()
                     || !service.env.is_empty()
                     || !service.secrets.is_empty()
+                    || !service.secret_env.is_empty()
                 {
                     return Err(
                         "static releases take no persistent path, environment or secrets".into(),
@@ -221,6 +248,28 @@ impl ApplicationSpec {
         }
         Ok(())
     }
+
+    /// Refuses domains equal to or under the management hostname: Caddy would
+    /// get two sites for one host and reject the whole configuration.
+    pub fn check_management_hostname(&self, management: &str) -> Result<(), String> {
+        let management = normalize_hostname(management);
+        for domain in &self.domains {
+            let host = normalize_hostname(&domain.hostname);
+            if host == management || host.ends_with(&format!(".{management}")) {
+                return Err(format!("{host} belongs to the management hostname {management}"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Environment names Dendrophylax sets itself.
+pub const RESERVED_ENV_PREFIX: &str = "DENDROPHYLAX_";
+
+pub fn validate_slug(slug: &str) -> Result<(), String> {
+    let ok = (2..=64).contains(&slug.len())
+        && slug.split('-').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()));
+    if ok { Ok(()) } else { Err("slug must be 2-64 lowercase letters or digits in hyphen-separated words".into()) }
 }
 
 pub fn valid_app_id(value: &str) -> bool {
@@ -242,7 +291,13 @@ fn validate_env_name(name: &str) -> Result<(), String> {
     let ok = name.len() <= 128
         && matches!(bytes.next(), Some(b) if b.is_ascii_alphabetic() || b == b'_')
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_');
-    if ok { Ok(()) } else { Err(format!("invalid environment variable name {name:?}")) }
+    if !ok {
+        return Err(format!("invalid environment variable name {name:?}"));
+    }
+    if name.to_ascii_uppercase().starts_with(RESERVED_ENV_PREFIX) {
+        return Err(format!("{RESERVED_ENV_PREFIX}* names are reserved"));
+    }
+    Ok(())
 }
 
 pub fn validate_secret_name(name: &str) -> Result<(), String> {
@@ -250,7 +305,13 @@ pub fn validate_secret_name(name: &str) -> Result<(), String> {
     let ok = name.len() <= 64
         && matches!(bytes.next(), Some(b) if b.is_ascii_uppercase() || b == b'_')
         && bytes.all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
-    if ok { Ok(()) } else { Err(format!("secret name {name:?} must match [A-Z_][A-Z0-9_]*")) }
+    if !ok {
+        return Err(format!("secret name {name:?} must match [A-Z_][A-Z0-9_]*"));
+    }
+    if name.starts_with(RESERVED_ENV_PREFIX) {
+        return Err(format!("{RESERVED_ENV_PREFIX}* names are reserved"));
+    }
+    Ok(())
 }
 
 pub fn validate_health_path(path: &str) -> Result<(), String> {
@@ -394,6 +455,35 @@ mod tests {
         assert!(!valid_hostname("-a.example.com"));
         assert!(valid_app_id("app_0123456789abcdef01234567"));
         assert!(!valid_app_id("app_0123456789ABCDEF01234567"));
+    }
+
+    #[test]
+    fn metadata_secret_env_and_reserved_names() {
+        let mut s = spec();
+        s.slug = Some("flower-press".into());
+        s.description = Some("a press".into());
+        s.services[0].secret_env = vec!["SESSION_SECRET".into()];
+        s.validate(Some(Runtime::Container)).unwrap();
+        s.slug = Some("Bad_Slug".into());
+        assert!(s.validate(None).is_err());
+        s.slug = None;
+        s.services[0].secret_env = vec!["DB_PASSWORD".into()];
+        assert!(s.validate(None).is_err(), "listed as both file and env");
+        s.services[0].secret_env.clear();
+        s.services[0].env.push(EnvVar { name: "DENDROPHYLAX_APP_ID".into(), value: "x".into() });
+        assert!(s.validate(None).is_err());
+        assert!(validate_secret_name("DENDROPHYLAX_KEY").is_err());
+    }
+
+    #[test]
+    fn management_hostname_is_protected() {
+        let mut s = spec();
+        s.check_management_hostname("apps.example.com").unwrap();
+        s.domains.push(Domain { hostname: "Apps.Example.com.".into(), primary: false, enabled: true });
+        assert!(s.check_management_hostname("apps.example.com").is_err());
+        s.domains.pop();
+        s.domains.push(Domain { hostname: "x.apps.example.com".into(), primary: false, enabled: false });
+        assert!(s.check_management_hostname("apps.example.com").is_err());
     }
 
     #[test]

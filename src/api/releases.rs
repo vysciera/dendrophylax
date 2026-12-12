@@ -30,6 +30,25 @@ impl From<ReleaseError> for ApiError {
     }
 }
 
+/// Deletes a release no retained revision refers to.
+pub async fn delete(
+    State(state): State<AppState>,
+    Path((app_id, release_id)): Path<(String, String)>,
+) -> ApiResult<StatusCode> {
+    require_app_id(&app_id)?;
+    let release = state
+        .store
+        .get_release(release_id.clone())
+        .await?
+        .filter(|r| r.app_id == app_id)
+        .ok_or_else(|| ApiError::not_found(format!("release {release_id} not found")))?;
+    if state.store.referenced_release_ids().await?.contains(&release.id) {
+        return Err(ApiError::conflict("a retained spec revision uses this release"));
+    }
+    state.releases()?.delete(&release).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub async fn list(State(state): State<AppState>, Path(app_id): Path<String>) -> ApiResult<Json<Value>> {
     require_app_id(&app_id)?;
     let releases = state.store.list_releases(Some(app_id)).await?;
@@ -44,6 +63,8 @@ pub struct ImageRequest {
     digest: Option<String>,
     #[serde(default)]
     version: Option<String>,
+    #[serde(default)]
+    notes: Option<String>,
 }
 
 pub async fn create_image(
@@ -55,7 +76,7 @@ pub async fn create_image(
     let request: ImageRequest = required_json(&body)?;
     let release = state
         .releases()?
-        .create_image(&app_id, &request.image, request.digest, request.version)
+        .create_image(&app_id, &request.image, request.digest, request.version, request.notes)
         .await?;
     Ok((StatusCode::CREATED, Json(json!({ "release": release }))))
 }
@@ -67,6 +88,7 @@ pub struct ArchiveQuery {
     /// SHA-256 of the archive (hex, optionally prefixed with `sha256:`).
     sha256: String,
     version: Option<String>,
+    notes: Option<String>,
 }
 
 /// Streams a ZIP upload into staging, hashing it as it arrives, then turns it
@@ -94,7 +116,7 @@ pub async fn upload_archive(
         }
     };
     let release = releases
-        .create_from_archive(&app_id, kind, upload, &query.sha256, query.version)
+        .create_from_archive(&app_id, kind, upload, &query.sha256, query.version, query.notes)
         .await?;
     Ok((StatusCode::CREATED, Json(json!({ "release": release }))))
 }

@@ -37,9 +37,36 @@ impl Store {
         app_id: String,
         spec: ApplicationSpec,
     ) -> Result<Revision, StorageError> {
+        self.save_spec_if(app_id, spec, None).await
+    }
+
+    /// Like [`Store::save_spec`], but only when the application's current
+    /// revision is `expected` (0 for an application that does not exist yet).
+    /// Guards read-modify-write edits against lost updates.
+    pub async fn save_spec_if(
+        &self,
+        app_id: String,
+        spec: ApplicationSpec,
+        expected: Option<i64>,
+    ) -> Result<Revision, StorageError> {
         let encoded = serde_json::to_string(&spec)?;
         self.write(move |c| {
             Box::pin(async move {
+                if let Some(expected) = expected {
+                    let mut rows = c
+                        .query("SELECT current_revision FROM applications WHERE id = ?1", [app_id.as_str()])
+                        .await?;
+                    let current: i64 = match rows.next().await? {
+                        Some(row) => row.get(0)?,
+                        None => 0,
+                    };
+                    drop(rows);
+                    if current != expected {
+                        return Err(StorageError::Precondition(format!(
+                            "the spec changed: current revision is {current}, not {expected}"
+                        )));
+                    }
+                }
                 check_domains(c, &app_id, &spec).await?;
 
                 let now = now_ms();
@@ -197,6 +224,13 @@ impl Store {
 async fn check_domains(c: &Connection, app_id: &str, spec: &ApplicationSpec) -> Result<(), StorageError> {
     if spec.desired == DesiredState::Absent {
         return Ok(());
+    }
+    if let Some(slug) = &spec.slug {
+        for other in select_applications(c).await? {
+            if other.id != app_id && other.spec.desired != DesiredState::Absent && other.spec.slug.as_ref() == Some(slug) {
+                return Err(StorageError::Conflict(format!("slug {slug} is used by {}", other.id)));
+            }
+        }
     }
     let wanted: HashSet<String> = spec
         .domains

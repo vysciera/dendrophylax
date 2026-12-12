@@ -73,7 +73,7 @@ async fn pulls_private_images_with_credentials_and_mounts_data_and_secrets() {
     let image = "ghcr.io/vysciera/flowerpress:1.0";
     let pinned = format!("{image}@{digest}");
     host.docker.add_remote_image(&pinned);
-    let release = host.releases.create_image(APP_A, image, Some(digest), Some("1.0".into())).await.unwrap();
+    let release = host.releases.create_image(APP_A, image, Some(digest), Some("1.0".into()), None).await.unwrap();
     host.store.set_secret(APP_A.into(), "DB_PASSWORD".into(), "hunter2".into()).await.unwrap();
 
     let spec = container_spec(&release.id, json!({

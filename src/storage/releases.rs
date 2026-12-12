@@ -9,7 +9,7 @@ use crate::{
 
 use super::{StorageError, Store, collect};
 
-const RELEASE_COLUMNS: &str = "id, app_id, kind, image, digest, version, sha256, size_bytes, created_at";
+const RELEASE_COLUMNS: &str = "id, app_id, kind, image, digest, version, sha256, size_bytes, created_at, notes";
 
 impl Store {
     pub async fn insert_release(&self, release: Release) -> Result<(), StorageError> {
@@ -21,7 +21,7 @@ impl Store {
                 };
                 c.execute(
                     &format!(
-                        "INSERT INTO releases ({RELEASE_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
+                        "INSERT INTO releases ({RELEASE_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
                     ),
                     turso::params![
                         release.id.as_str(),
@@ -33,6 +33,7 @@ impl Store {
                         release.sha256.clone(),
                         release.size_bytes,
                         release.created_at,
+                        release.notes.clone(),
                     ],
                 )
                 .await?;
@@ -154,5 +155,6 @@ fn release_from_row(row: &Row) -> Result<Release, StorageError> {
         sha256: row.get(6)?,
         size_bytes: row.get(7)?,
         created_at: row.get(8)?,
+        notes: row.get(9)?,
     })
 }
