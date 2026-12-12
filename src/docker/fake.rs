@@ -33,6 +33,8 @@ pub struct FakeState {
     pub in_use_images: HashSet<String>,
     pub pulls: Vec<(String, Option<RegistryAuth>)>,
     pub calls: Vec<String>,
+    /// Every stop, with the timeout it was given.
+    pub stops: Vec<(String, u32)>,
     next_id: u64,
 }
 
@@ -246,10 +248,11 @@ impl Docker for FakeDocker {
         })
     }
 
-    fn stop_container<'a>(&'a self, name: &'a str, _timeout_secs: u32) -> BoxFuture<'a, DockerResult<()>> {
+    fn stop_container<'a>(&'a self, name: &'a str, timeout_secs: u32) -> BoxFuture<'a, DockerResult<()>> {
         Box::pin(async move {
             self.record(format!("stop {name}"));
             self.with(|s| {
+                s.stops.push((name.to_string(), timeout_secs));
                 if let Some(container) = s.containers.get_mut(name) {
                     container.running = false;
                 }

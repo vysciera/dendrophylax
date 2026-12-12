@@ -116,7 +116,7 @@ impl Config {
             revision_retention: int("REVISION_RETENTION", 20)? as usize,
             release_grace: duration("RELEASE_GRACE", Duration::from_secs(24 * 3600))?,
             cleanup_interval: duration("CLEANUP_INTERVAL", Duration::from_secs(3600))?,
-            build_timeout: duration("BUILD_TIMEOUT", Duration::from_secs(15 * 60))?,
+            build_timeout: duration("BUILD_TIMEOUT", Duration::from_secs(45 * 60))?,
             job_workers: int("JOB_WORKERS", 2)?.clamp(1, 8) as usize,
             heavy_jobs: int("HEAVY_JOBS", 1)?.clamp(1, 8) as usize,
             max_upload_bytes: int("MAX_UPLOAD_BYTES", 256 * 1024 * 1024)? as u64,

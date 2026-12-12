@@ -1,6 +1,10 @@
 //! One-off commands (restart, snapshot, restore, data reset) and read-only views.
 
-use std::{fs, os::unix::fs::PermissionsExt};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+};
 
 use crate::{
     archive,
@@ -56,6 +60,7 @@ impl Runtime {
     ) -> Result<Snapshot, ExecutionError> {
         let data = self.layout.data_dir(app_id);
         let dir = self.layout.snapshots_dir(app_id);
+        let exclude = self.snapshot_exclusions(app_id).await;
         let id = format!("snap_{}", ordered_token());
         let file = self.layout.snapshot_file(app_id, &id);
         let temp = dir.join(format!(".{id}.partial"));
@@ -65,7 +70,7 @@ impl Runtime {
                 fs::create_dir_all(&data).map_err(|e| e.to_string())?;
                 fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
                 fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
-                let result = archive::write_snapshot(&data, &temp)
+                let result = archive::write_snapshot(&data, &temp, &exclude)
                     .map_err(|e| e.to_string())
                     .and_then(|size| fs::rename(&temp, &file).map(|()| size).map_err(|e| e.to_string()));
                 if result.is_err() {
@@ -97,6 +102,14 @@ impl Runtime {
         Ok(snapshot)
     }
 
+    /// The current spec's snapshot exclusions, as relative paths.
+    async fn snapshot_exclusions(&self, app_id: &str) -> Vec<PathBuf> {
+        match self.store.get_application(app_id.to_string()).await {
+            Ok(Some(app)) => app.spec.snapshot_exclude().into_iter().map(PathBuf::from).collect(),
+            _ => Vec::new(),
+        }
+    }
+
     /// Deletes the oldest snapshots beyond the retention count, never `keep`.
     pub(crate) async fn prune_snapshots(&self, app_id: &str, keep: &str) -> Result<usize, ExecutionError> {
         let snapshots = self.store.list_snapshots(app_id.to_string()).await?;
@@ -124,6 +137,7 @@ impl Runtime {
         let archive_path = self.layout.snapshot_file(app_id, snapshot_id);
         let app_dir = self.layout.app_dir(app_id);
         let data = self.layout.data_dir(app_id);
+        let exclude = self.snapshot_exclusions(app_id).await;
         tokio::task::spawn_blocking(move || -> Result<(), String> {
             let token = crate::util::token24();
             let staged = app_dir.join(format!(".restore-{token}"));
@@ -131,6 +145,11 @@ impl Runtime {
             if let Err(error) = archive::restore_snapshot(&archive_path, &staged) {
                 let _ = fs::remove_dir_all(&staged);
                 return Err(error.to_string());
+            }
+            // Excluded paths stay as they are now, not as the snapshot had them.
+            if let Err(error) = carry_over(&data, &staged, &exclude) {
+                let _ = fs::remove_dir_all(&staged);
+                return Err(error);
             }
             if data.exists() {
                 fs::rename(&data, &old).map_err(|e| e.to_string())?;
@@ -193,13 +212,13 @@ impl Runtime {
 
     /// Takes a consistent snapshot: the runtime is stopped while its data is archived.
     pub async fn snapshot(&self, app_id: &str, reason: &str, ctx: &JobContext) -> Result<Snapshot, ExecutionError> {
-        self.container_app(app_id).await?;
+        let app = self.container_app(app_id).await?;
         let name = container_name(app_id);
         let container = self.docker.inspect_container(&name).await?;
         let running = container.as_ref().is_some_and(|c| c.running);
         if running {
             ctx.stage("stopping", "stopping the runtime for a consistent snapshot").await;
-            self.docker.stop_container(&name, 15).await?;
+            self.docker.stop_container(&name, app.spec.stop_timeout()).await?;
         }
         ctx.stage("snapshotting", "archiving application data").await;
         let revision = container.as_ref().and_then(|c| c.labels.get(LABEL_REVISION)?.parse().ok());
@@ -214,12 +233,12 @@ impl Runtime {
 
     /// Restores a snapshot: stops the runtime, swaps the data, and starts it again.
     pub async fn restore(&self, app_id: &str, snapshot_id: &str, ctx: &JobContext) -> Result<Snapshot, ExecutionError> {
-        self.container_app(app_id).await?;
+        let app = self.container_app(app_id).await?;
         let name = container_name(app_id);
         let running = self.docker.inspect_container(&name).await?.is_some_and(|c| c.running);
         if running {
             ctx.stage("stopping", "stopping the runtime before the restore").await;
-            self.docker.stop_container(&name, 15).await?;
+            self.docker.stop_container(&name, app.spec.stop_timeout()).await?;
         }
         let result = self.restore_data(app_id, snapshot_id, ctx).await;
         if running {
@@ -239,7 +258,7 @@ impl Runtime {
         let running = container.as_ref().is_some_and(|c| c.running);
         if running {
             ctx.stage("stopping", "stopping the runtime before the data reset").await;
-            self.docker.stop_container(&name, 15).await?;
+            self.docker.stop_container(&name, app.spec.stop_timeout()).await?;
         }
         let restart = |error: ExecutionError| async {
             if running {
@@ -351,4 +370,26 @@ impl Runtime {
             .into_iter()
             .find(|s| s.revision == Some(revision)))
     }
+}
+
+/// Moves each excluded path from the live data into the staged restore,
+/// replacing whatever the snapshot held there.
+fn carry_over(data: &Path, staged: &Path, exclude: &[PathBuf]) -> Result<(), String> {
+    for relative in exclude {
+        let live = data.join(relative);
+        if fs::symlink_metadata(&live).is_err() {
+            continue;
+        }
+        let target = staged.join(relative);
+        match fs::symlink_metadata(&target) {
+            Ok(meta) if meta.is_dir() => fs::remove_dir_all(&target).map_err(|e| e.to_string())?,
+            Ok(_) => fs::remove_file(&target).map_err(|e| e.to_string())?,
+            Err(_) => {}
+        }
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::rename(&live, &target).map_err(|e| format!("keep {}: {e}", relative.display()))?;
+    }
+    Ok(())
 }

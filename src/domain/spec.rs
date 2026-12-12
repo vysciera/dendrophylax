@@ -89,6 +89,70 @@ pub struct Service {
     pub persistent_path: Option<String>,
     #[serde(default)]
     pub routed: bool,
+    /// Per-application overrides of the host's container limits.
+    #[serde(default, skip_serializing_if = "Limits::is_empty")]
+    pub limits: Limits,
+    /// Paths inside the persistent data, relative to it, left out of
+    /// snapshots and left in place by restores and rollbacks (for example an
+    /// application's own backup or scratch directory).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub snapshot_exclude: Vec<String>,
+}
+
+/// Container limits; unset values use the host defaults.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Limits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mb: Option<u32>,
+    /// 100 is one CPU.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_percent: Option<u32>,
+    /// Size of the `/tmp` tmpfs. It counts against the memory limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmp_mb: Option<u32>,
+    /// How long the container gets to exit after SIGTERM before it is killed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_timeout_seconds: Option<u32>,
+}
+
+impl Limits {
+    pub fn is_empty(&self) -> bool {
+        *self == Limits::default()
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        let check = |value: Option<u32>, range: std::ops::RangeInclusive<u32>, what: &str| match value {
+            Some(v) if !range.contains(&v) => {
+                Err(format!("{what} must be between {} and {}", range.start(), range.end()))
+            }
+            _ => Ok(()),
+        };
+        check(self.memory_mb, 64..=65_536, "memory_mb")?;
+        check(self.cpu_percent, 10..=6_400, "cpu_percent")?;
+        check(self.tmp_mb, 1..=16_384, "tmp_mb")?;
+        check(self.stop_timeout_seconds, 1..=600, "stop_timeout_seconds")?;
+        if let (Some(tmp), Some(memory)) = (self.tmp_mb, self.memory_mb)
+            && tmp >= memory
+        {
+            return Err("tmp_mb counts against memory_mb and must be smaller".into());
+        }
+        Ok(())
+    }
+}
+
+/// Default seconds a container gets to stop.
+pub const DEFAULT_STOP_TIMEOUT: u32 = 15;
+
+fn validate_snapshot_exclude(path: &str) -> Result<(), String> {
+    let bad = || format!("snapshot_exclude path {path:?} must be relative, inside the data, without . or ..");
+    if path.is_empty() || path.len() > 255 || path.starts_with('/') || path.ends_with('/') || path.contains('\\') {
+        return Err(bad());
+    }
+    if path.chars().any(char::is_control) || path.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
+        return Err(bad());
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,6 +181,18 @@ impl ApplicationSpec {
     /// The service that receives routed traffic.
     pub fn routed_service(&self) -> Option<&Service> {
         self.services.iter().find(|service| service.routed)
+    }
+
+    /// Seconds the routed service gets to stop after SIGTERM.
+    pub fn stop_timeout(&self) -> u32 {
+        self.routed_service()
+            .and_then(|s| s.limits.stop_timeout_seconds)
+            .unwrap_or(DEFAULT_STOP_TIMEOUT)
+    }
+
+    /// The routed service's snapshot exclusions.
+    pub fn snapshot_exclude(&self) -> Vec<String> {
+        self.routed_service().map(|s| s.snapshot_exclude.clone()).unwrap_or_default()
     }
 
     pub fn primary_domain(&self) -> Option<&str> {
@@ -202,6 +278,17 @@ impl ApplicationSpec {
         if let Some(path) = &service.persistent_path {
             validate_persistent_path(path)?;
         }
+        service.limits.validate()?;
+        if service.snapshot_exclude.len() > 32 {
+            return Err("at most 32 snapshot_exclude paths".into());
+        }
+        let mut excluded = HashSet::new();
+        for path in &service.snapshot_exclude {
+            validate_snapshot_exclude(path)?;
+            if !excluded.insert(path.as_str()) {
+                return Err(format!("snapshot_exclude lists {path} twice"));
+            }
+        }
 
         match runtime {
             Some(Runtime::Static) => {
@@ -209,9 +296,12 @@ impl ApplicationSpec {
                     || !service.env.is_empty()
                     || !service.secrets.is_empty()
                     || !service.secret_env.is_empty()
+                    || !service.limits.is_empty()
+                    || !service.snapshot_exclude.is_empty()
                 {
                     return Err(
-                        "static releases take no persistent path, environment or secrets".into(),
+                        "static releases take no persistent path, environment, secrets, limits or snapshot exclusions"
+                            .into(),
                     );
                 }
             }

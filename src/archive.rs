@@ -279,10 +279,11 @@ pub fn find_root(dest: &Path, marker: &str) -> Result<PathBuf, ArchiveError> {
     )))
 }
 
-/// Writes `data_dir` to a gzipped tar at `out`, keeping modes and ownership.
-/// Refuses symlinks that are absolute or point outside the directory.
+/// Writes `data_dir` to a gzipped tar at `out`, keeping modes and ownership,
+/// leaving out the `exclude` paths (relative to `data_dir`) and what is under
+/// them. Refuses symlinks that are absolute or point outside the directory.
 /// Returns the archive size.
-pub fn write_snapshot(data_dir: &Path, out: &Path) -> Result<u64, ArchiveError> {
+pub fn write_snapshot(data_dir: &Path, out: &Path, exclude: &[PathBuf]) -> Result<u64, ArchiveError> {
     let file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(out)?;
     let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
     let mut builder = tar::Builder::new(encoder);
@@ -296,6 +297,9 @@ pub fn write_snapshot(data_dir: &Path, out: &Path) -> Result<u64, ArchiveError> 
         for child in children {
             let path = child.path();
             let relative = path.strip_prefix(data_dir).expect("walk stays inside data_dir");
+            if exclude.iter().any(|skip| skip == relative) {
+                continue;
+            }
             let kind = child.file_type()?;
             if kind.is_symlink() {
                 let target = fs::read_link(&path)?;
@@ -537,7 +541,7 @@ mod tests {
         symlink("deeper/x", data.join("nested/link")).unwrap();
 
         let archive = dir.join("snap.tar.gz");
-        let size = write_snapshot(&data, &archive).unwrap();
+        let size = write_snapshot(&data, &archive, &[]).unwrap();
         assert!(size > 0);
 
         let restored = dir.join("restored");
@@ -556,10 +560,10 @@ mod tests {
         let data = dir.join("data");
         fs::create_dir_all(&data).unwrap();
         symlink("../../etc/passwd", data.join("escape")).unwrap();
-        assert!(write_snapshot(&data, &dir.join("a.tar.gz")).is_err());
+        assert!(write_snapshot(&data, &dir.join("a.tar.gz"), &[]).is_err());
         fs::remove_file(data.join("escape")).unwrap();
         symlink("/etc/passwd", data.join("absolute")).unwrap();
-        assert!(write_snapshot(&data, &dir.join("b.tar.gz")).is_err());
+        assert!(write_snapshot(&data, &dir.join("b.tar.gz"), &[]).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 }

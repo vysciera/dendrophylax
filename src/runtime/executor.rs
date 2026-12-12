@@ -20,19 +20,24 @@ impl HostExecutor {
     }
 }
 
-fn limit(payload: &JobPayload) -> Duration {
-    Duration::from_secs(match payload {
-        JobPayload::Reconcile { .. } => 30 * 60,
-        JobPayload::Restart { .. } => 2 * 60,
-        JobPayload::Snapshot { .. } | JobPayload::Restore { .. } | JobPayload::ResetData { .. } => 10 * 60,
-        JobPayload::Cleanup {} => 5 * 60,
-    })
+/// Time limits per job. A reconcile may build, snapshot and health-check, so
+/// it gets the build timeout plus room for the rest; data jobs on a large
+/// application can take a while on a Pi.
+fn limit(payload: &JobPayload, build_timeout: Duration) -> Duration {
+    match payload {
+        JobPayload::Reconcile { .. } => build_timeout + Duration::from_secs(60 * 60),
+        JobPayload::Restart { .. } => Duration::from_secs(12 * 60),
+        JobPayload::Snapshot { .. } | JobPayload::Restore { .. } | JobPayload::ResetData { .. } => {
+            Duration::from_secs(60 * 60)
+        }
+        JobPayload::Cleanup {} => Duration::from_secs(15 * 60),
+    }
 }
 
 impl Executor for HostExecutor {
     async fn execute(&self, job: Job, ctx: JobContext) -> Result<Outcome, ExecutionError> {
         let runtime = &self.runtime;
-        let timeout = limit(&job.payload);
+        let timeout = limit(&job.payload, runtime.settings.build_timeout);
         let work = async {
             match &job.payload {
                 JobPayload::Reconcile { app_id, restore_snapshot, retry } => {

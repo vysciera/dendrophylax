@@ -65,7 +65,9 @@ can be cancelled, and are marked failed if the daemon stopped while they ran.
       "routed": true,
       "persistent_path": "/data",
       "env": [{ "name": "MODE", "value": "production" }],
-      "secrets": ["DATABASE_PASSWORD"]
+      "secrets": ["DATABASE_PASSWORD"],
+      "limits": { "memory_mb": 1536, "cpu_percent": 200, "tmp_mb": 256, "stop_timeout_seconds": 45 },
+      "snapshot_exclude": ["backups", "tmp"]
     }
   ]
 }
@@ -91,8 +93,25 @@ can be cancelled, and are marked failed if the daemon stopped while they ran.
   `DENDROPHYLAX_RELEASE_ID`, `DENDROPHYLAX_RELEASE_VERSION` and
   `DENDROPHYLAX_PRIMARY_DOMAIN`.
 
-Every container runs with a read-only root, no capabilities, no new privileges,
-a 64 MiB `/tmp`, and memory, CPU and PID limits.
+- `limits` overrides the host defaults for one application:
+  - `memory_mb` (64–65536);
+  - `cpu_percent`, where 100 is one CPU (10–6400);
+  - `tmp_mb`, the size of `/tmp` (1–16384). The `/tmp` tmpfs counts against
+    the memory limit, so it must be smaller than `memory_mb`;
+  - `stop_timeout_seconds`, how long the container has after SIGTERM before
+    it is killed (1–600, default 15).
+- `snapshot_exclude` lists paths inside the persistent data, relative to it,
+  that snapshots leave out. Restores and rollbacks leave those paths as they
+  are now. A data reset still empties everything. Use it for an application's
+  own backups or scratch space. Changing it alone doesn't redeploy.
+
+Every container runs with a read-only root, no capabilities and no new
+privileges. Unless the spec's `limits` say otherwise, it gets a 64 MiB `/tmp`
+and the host's memory and CPU limits; the PID limit always comes from the host.
+
+A reconcile job may run for the build timeout (`DENDROPHYLAX_BUILD_TIMEOUT`,
+default 45 minutes) plus an hour. Snapshot, restore and reset jobs may run for
+an hour.
 
 ### Releases
 

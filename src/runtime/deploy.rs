@@ -227,7 +227,7 @@ impl Runtime {
         let mut record = record_for(app, "noop", true, "already stopped");
         if container.as_ref().is_some_and(|c| c.running) {
             ctx.stage("stopping", "stopping runtime").await;
-            self.docker.stop_container(&name, 15).await?;
+            self.docker.stop_container(&name, app.spec.stop_timeout()).await?;
             record = record_for(app, "stop", true, "runtime stopped");
         }
         if let Some(snapshot) = restore {
@@ -251,7 +251,7 @@ impl Runtime {
         ctx.stage("removing", "removing runtime containers").await;
         if let Some(container) = &existing {
             if container.running {
-                self.docker.stop_container(&stable, 15).await?;
+                self.docker.stop_container(&stable, app.spec.stop_timeout()).await?;
             }
             if fs::read_dir(self.layout.data_dir(&app.id)).is_ok_and(|mut d| d.next().is_some()) {
                 let snapshot = self
@@ -301,8 +301,12 @@ impl Runtime {
         };
         let secrets = service.secrets.iter().map(lookup).collect::<Result<Vec<_>, _>>()?;
         let secret_env = service.secret_env.iter().map(lookup).collect::<Result<Vec<_>, _>>()?;
+        let mut shaping = spec.clone();
+        for service in &mut shaping.services {
+            service.snapshot_exclude.clear();
+        }
         let fingerprint = json!({
-            "spec": spec,
+            "spec": shaping,
             "release": release,
             "image": image,
             "secrets": secrets.iter().map(|(n, v)| (n.clone(), digest_hex(v.as_bytes()))).collect::<Vec<_>>(),
@@ -342,8 +346,10 @@ impl Runtime {
         labels.insert(LABEL_REVISION.to_string(), plan.revision.to_string());
         labels.insert(LABEL_RELEASE.to_string(), plan.release.id.clone());
         labels.insert(LABEL_CONFIG.to_string(), plan.key.clone());
+        let limits = &service.limits;
+        let tmp_bytes = u64::from(limits.tmp_mb.unwrap_or(64)) << 20;
         let mut tmpfs = BTreeMap::new();
-        tmpfs.insert("/tmp".to_string(), "rw,noexec,nosuid,size=67108864,mode=1777".to_string());
+        tmpfs.insert("/tmp".to_string(), format!("rw,noexec,nosuid,size={tmp_bytes},mode=1777"));
 
         let docker_path = |path: PathBuf| self.layout.docker_path(&path).map_err(fail);
         let (entrypoint, env, binds) = match plan.kind {
@@ -396,8 +402,8 @@ impl Runtime {
             network: network_name(&plan.app_id),
             binds,
             tmpfs,
-            memory_bytes: self.settings.memory_bytes,
-            nano_cpus: self.settings.nano_cpus,
+            memory_bytes: limits.memory_mb.map_or(self.settings.memory_bytes, |mb| i64::from(mb) << 20),
+            nano_cpus: limits.cpu_percent.map_or(self.settings.nano_cpus, |p| i64::from(p) * 10_000_000),
             pids_limit: self.settings.pids_limit,
             expose_http: true,
         })
@@ -601,7 +607,7 @@ impl Runtime {
                 && current.running
             {
                 ctx.stage("stopping", "stopping the runtime for the data rollback").await;
-                self.docker.stop_container(&container_name(&app.id), 15).await?;
+                self.docker.stop_container(&container_name(&app.id), app.spec.stop_timeout()).await?;
             }
             let revision = stable.as_ref().and_then(revision_label);
             let release = stable.as_ref().and_then(|c| c.labels.get(LABEL_RELEASE).cloned());
@@ -742,7 +748,7 @@ impl Runtime {
         if plan.kind == RuntimeKind::Container {
             if was_running && safety.is_none() {
                 ctx.stage("stopping", "stopping the current runtime").await;
-                self.docker.stop_container(&stable, 15).await?;
+                self.docker.stop_container(&stable, plan.spec.stop_timeout()).await?;
             }
             if snapshot.is_none() {
                 ctx.stage("snapshotting", "snapshotting data before the deploy").await;
