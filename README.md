@@ -156,18 +156,38 @@ sudo dendrophylax rollback app_… 3
 
 ## On the Pi
 
+On a fresh 64-bit Raspberry Pi OS Lite, one command installs everything:
+Docker CE, Dendrophylax, Caddy and [Cypress](https://github.com/vysciera/cypress).
+
 ```sh
-cargo build --release
-sudo deploy/bootstrap-pi.sh
+curl -fsSL https://raw.githubusercontent.com/vysciera/dendrophylax/main/deploy/install-pi.sh \
+  | sudo DOMAIN=apps.example.com EMAIL=you@example.com sh
 ```
 
-The bootstrap script creates the directories, builds `dendrophylax-static:local`
-(`Dockerfile.static`), starts the `dendrophylax-caddy` container on the
-`dendrophylax-proxy` network (with its admin socket in
-`/run/dendrophylax/caddy`), installs the binary, the environment file
-(`deploy/dendrophylax.env.example` → `/etc/dendrophylax/dendrophylax.env`) and
-the systemd unit, and starts the service. Cypress joins `dendrophylax-proxy` and
-is served at `DENDROPHYLAX_MANAGEMENT_HOSTNAME`.
+`deploy/install-pi.sh` does the following:
+
+- Installs Docker CE when the installed Docker is older than API 1.44, and
+  enables the memory cgroup that Pi kernels leave off.
+- Checks both repositories out under `/opt/neworigami`.
+- Builds `dendrophylax-static:local` from `Dockerfile.static`. The Rust compile
+  runs inside Docker, with temporary swap and fewer jobs on small Pis. It then
+  copies the same binary out for the host.
+- Builds `cypress:local`.
+- Writes `/etc/dendrophylax/dendrophylax.env`, the secret key, the Caddyfile
+  (with the ACME email) and a Cypress setup token.
+- Starts the `dendrophylax-caddy` container, the systemd unit (with paths under
+  `APPS_ROOT`), the `cypress` container and the health timer.
+- Prints the setup token and the DNS and port-forwarding steps.
+
+`APPS_ROOT` is `/srv/nvme/apps` when `/srv/nvme` is mounted, and `/srv/apps`
+otherwise. Rerunning the script updates and restarts everything with the
+settings already stored.
+
+Cypress runs on the `dendrophylax-proxy` network as `cypress:8080`. It reaches
+the API socket through the `dendrophylax` group (`DENDROPHYLAX_SOCKET_GID`).
+
+`deploy/bootstrap-pi.sh` is the older path for a host where the binary was
+built with `cargo build --release` on the host itself.
 
 Files on the host, under `DENDROPHYLAX_DATA_ROOT` (`/srv/nvme/apps/dendrophylax`):
 

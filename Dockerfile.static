@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1
 # The image every static site and health probe runs: the dendrophylax binary,
 # used as `dendrophylax serve-static` and `dendrophylax probe`.
 ARG RUST_IMAGE=rust:1-bookworm
@@ -8,9 +9,15 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY migrations ./migrations
-RUN cargo build --release --locked --bin dendrophylax
+# Low-memory Pis: pass --build-arg CARGO_BUILD_JOBS=1 or 2.
+ARG CARGO_BUILD_JOBS=
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    if [ -n "$CARGO_BUILD_JOBS" ]; then export CARGO_BUILD_JOBS; else unset CARGO_BUILD_JOBS; fi; \
+    cargo build --release --locked --bin dendrophylax \
+    && install -D target/release/dendrophylax /out/dendrophylax
 
 FROM ${RUNTIME_IMAGE}
-COPY --from=build /src/target/release/dendrophylax /usr/local/bin/dendrophylax
+COPY --from=build /out/dendrophylax /usr/local/bin/dendrophylax
 USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/dendrophylax", "serve-static"]

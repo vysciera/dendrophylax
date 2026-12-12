@@ -24,7 +24,7 @@ NoNewPrivileges=true
 ProtectHome=true
 ProtectSystem=full
 PrivateTmp=true
-ReadWritePaths=/srv/nvme/apps /run/dendrophylax /var/run/docker.sock
+ReadWritePaths=/srv/nvme/apps /run/dendrophylax /etc/dendrophylax /var/run/docker.sock
 
 [Install]
 WantedBy=multi-user.target
