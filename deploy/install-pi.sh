@@ -176,7 +176,17 @@ SETUP_TOKEN=$(sed -n 's/^CYPRESS_SETUP_TOKEN=//p' "$CYPRESS_ENV")
 docker network inspect dendrophylax-proxy >/dev/null 2>&1 || docker network create dendrophylax-proxy >/dev/null
 
 say "starting Caddy"
-docker pull -q "$CADDY_IMAGE" >/dev/null
+# Registries have bad minutes (502s, timeouts): retry, and fall back to a copy already here.
+pulled=""
+for wait in 0 5 15 30 60; do
+  sleep "$wait"
+  if docker pull -q "$CADDY_IMAGE" >/dev/null; then pulled=1; break; fi
+  echo "pulling $CADDY_IMAGE failed; retrying" >&2
+done
+if [ -z "$pulled" ]; then
+  docker image inspect "$CADDY_IMAGE" >/dev/null 2>&1 || die "could not pull $CADDY_IMAGE; check the Pi's network and rerun"
+  echo "using the copy of $CADDY_IMAGE already on this Pi" >&2
+fi
 docker rm -f dendrophylax-caddy >/dev/null 2>&1 || true
 docker run -d --name dendrophylax-caddy --restart unless-stopped \
   --network dendrophylax-proxy \
