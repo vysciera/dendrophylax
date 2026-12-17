@@ -416,9 +416,14 @@ impl Docker for FakeDocker {
         })
     }
 
-    fn connect_network<'a>(&'a self, network: &'a str, container: &'a str) -> BoxFuture<'a, DockerResult<()>> {
+    fn connect_network<'a>(
+        &'a self,
+        network: &'a str,
+        container: &'a str,
+        aliases: &'a [&'a str],
+    ) -> BoxFuture<'a, DockerResult<()>> {
         Box::pin(async move {
-            self.record(format!("network connect {network} {container}"));
+            self.record(format!("network connect {network} {container} as {}", aliases.join(",")));
             self.with(|s| {
                 let network = s.networks.get_mut(network).ok_or_else(|| not_found("network"))?;
                 network.containers.push(container.to_string());

@@ -21,6 +21,7 @@ use tokio::{net::UnixListener, sync::mpsc};
 struct Seen {
     created: Option<(String, Value)>,
     auth: Option<String>,
+    connected: Option<(String, Value)>,
 }
 
 fn frame(stream: u8, text: &str) -> Vec<u8> {
@@ -38,6 +39,7 @@ async fn serve() -> (EngineClient, Arc<Mutex<Seen>>, std::path::PathBuf) {
 
     let created = Arc::clone(&seen);
     let pulled = Arc::clone(&seen);
+    let connected = Arc::clone(&seen);
     let app = Router::new()
         .route("/version", get(|| async { Json(json!({"Version": "27.3.1", "ApiVersion": "1.47", "MinAPIVersion": "1.24"})) }))
         .route("/v1.44/containers/{name}/json", get(|Path(name): Path<String>| async move {
@@ -56,6 +58,13 @@ async fn serve() -> (EngineClient, Arc<Mutex<Seen>>, std::path::PathBuf) {
             async move {
                 seen.lock().unwrap().created = Some((q["name"].clone(), body));
                 (StatusCode::CREATED, Json(json!({"Id": "new-id", "Warnings": []})))
+            }
+        }))
+        .route("/v1.44/networks/{name}/connect", post(move |Path(name): Path<String>, Json(body): Json<Value>| {
+            let seen = Arc::clone(&connected);
+            async move {
+                seen.lock().unwrap().connected = Some((name, body));
+                StatusCode::OK
             }
         }))
         .route("/v1.44/containers/{name}/start", post(|| async { StatusCode::NOT_MODIFIED }))
@@ -113,6 +122,11 @@ async fn talks_to_the_engine_api() {
     let (name, body) = seen.lock().unwrap().created.clone().unwrap();
     assert_eq!(name, "dendrophylax-x");
     assert_eq!(body["HostConfig"]["ReadonlyRootfs"], true);
+
+    client.connect_network("dphnet-x", "caddy", &["apps.example.com"]).await.unwrap();
+    let (network, body) = seen.lock().unwrap().connected.clone().unwrap();
+    assert_eq!(network, "dphnet-x");
+    assert_eq!(body, json!({"Container": "caddy", "EndpointConfig": {"Aliases": ["apps.example.com"]}}));
 
     // 304 Not Modified (already started) is success.
     client.start_container("dendrophylax-x").await.unwrap();

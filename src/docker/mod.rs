@@ -212,7 +212,13 @@ pub trait Docker: Send + Sync + 'static {
         name: &'a str,
         labels: &'a BTreeMap<String, String>,
     ) -> BoxFuture<'a, DockerResult<()>>;
-    fn connect_network<'a>(&'a self, network: &'a str, container: &'a str) -> BoxFuture<'a, DockerResult<()>>;
+    /// Attaches a container, which the others there also find by `aliases`.
+    fn connect_network<'a>(
+        &'a self,
+        network: &'a str,
+        container: &'a str,
+        aliases: &'a [&'a str],
+    ) -> BoxFuture<'a, DockerResult<()>>;
     fn disconnect_network<'a>(&'a self, network: &'a str, container: &'a str) -> BoxFuture<'a, DockerResult<()>>;
     /// Removes a network; succeeds if it is already gone.
     fn remove_network<'a>(&'a self, name: &'a str) -> BoxFuture<'a, DockerResult<()>>;

@@ -534,11 +534,16 @@ impl Docker for EngineClient {
         ))
     }
 
-    fn connect_network<'a>(&'a self, network: &'a str, container: &'a str) -> BoxFuture<'a, DockerResult<()>> {
+    fn connect_network<'a>(
+        &'a self,
+        network: &'a str,
+        container: &'a str,
+        aliases: &'a [&'a str],
+    ) -> BoxFuture<'a, DockerResult<()>> {
         Box::pin(self.call_empty(
             Method::POST,
             format!("/networks/{}/connect", encode(network)),
-            Body::json(&json!({ "Container": container })),
+            Body::json(&json!({ "Container": container, "EndpointConfig": { "Aliases": aliases } })),
         ))
     }
 

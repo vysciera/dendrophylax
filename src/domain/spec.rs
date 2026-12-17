@@ -170,6 +170,10 @@ pub struct ApplicationSpec {
     pub desired: DesiredState,
     #[serde(default)]
     pub visibility: Visibility,
+    /// Whether Cypress may tell anyone that this application exists, where it
+    /// is and whether it runs. Other sites show applications from that.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub showcase: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub domains: Vec<Domain>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -218,6 +222,9 @@ impl ApplicationSpec {
         }
         if let Some(slug) = &self.slug {
             validate_slug(slug)?;
+        }
+        if self.showcase && self.slug.is_none() {
+            return Err("a showcased application needs a slug, which is how others refer to it".into());
         }
         if let Some(description) = &self.description
             && (description.len() > 2000 || description.contains('\0'))

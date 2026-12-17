@@ -84,11 +84,17 @@ can be cancelled, and are marked failed if the daemon stopped while they ran.
   environment variables instead (visible in `docker inspect`, so prefer files).
   Values never leave Dendrophylax, and are encrypted at rest (ChaCha20-Poly1305,
   key in `/etc/dendrophylax/secret.key`, kept off the data disk).
+- `showcase` (default `false`) lets Cypress tell anyone the application's name,
+  slug, address and whether it runs. It needs a `slug`, changing it doesn't
+  redeploy, and a clone starts without it.
 - `slug` (unique among live applications) and `description` are optional
   metadata for Cypress. `DENDROPHYLAX_*` names are reserved.
 - Domains may not be, or sit under, the management hostname.
 - `PUT` accepts `If-Match: "<revision>"` (`"0"` for a new application) and
   answers `412` if the spec changed since it was read.
+- On an application's own network, Caddy also answers to the management
+  hostname, so `https://<management hostname>` works from inside a container
+  whatever the router does.
 - Containers also get `DENDROPHYLAX_APP_ID`, `DENDROPHYLAX_REVISION`,
   `DENDROPHYLAX_RELEASE_ID`, `DENDROPHYLAX_RELEASE_VERSION` and
   `DENDROPHYLAX_PRIMARY_DOMAIN`.

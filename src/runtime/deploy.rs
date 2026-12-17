@@ -301,7 +301,10 @@ impl Runtime {
         };
         let secrets = service.secrets.iter().map(lookup).collect::<Result<Vec<_>, _>>()?;
         let secret_env = service.secret_env.iter().map(lookup).collect::<Result<Vec<_>, _>>()?;
+        // What doesn't shape the container is left out, so changing it alone
+        // doesn't redeploy.
         let mut shaping = spec.clone();
+        shaping.showcase = false;
         for service in &mut shaping.services {
             service.snapshot_exclude.clear();
         }

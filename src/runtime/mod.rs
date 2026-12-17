@@ -300,6 +300,9 @@ impl Runtime {
     }
 
     /// Ensures the application's network exists and Caddy is attached to it.
+    /// Caddy answers there to the management hostname, so an application can
+    /// ask Cypress what is showcased without leaving the host: not every
+    /// router lets a host reach its own public address.
     pub(crate) async fn ensure_network(&self, app_id: &str) -> Result<String, ExecutionError> {
         let name = network_name(app_id);
         let network = match self.docker.inspect_network(&name).await? {
@@ -318,7 +321,7 @@ impl Runtime {
         let caddy = &self.settings.caddy_container;
         if !network.containers.iter().any(|c| c == caddy) {
             self.docker
-                .connect_network(&name, caddy)
+                .connect_network(&name, caddy, &[self.settings.management.hostname.as_str()])
                 .await
                 .map_err(|e| fail(format!("connect Caddy to {name}: {e}")))?;
         }

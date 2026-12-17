@@ -140,6 +140,7 @@ pub async fn clone(
     spec.name = request.name;
     spec.slug = request.slug;
     spec.domains = request.domains;
+    spec.showcase = false;
     spec.desired = request.desired.unwrap_or(DesiredState::Running);
     spec.validate(Some(release.source.runtime())).map_err(ApiError::unprocessable)?;
     if let Some(management) = state.management_hostname() {
